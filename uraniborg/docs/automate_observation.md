@@ -183,14 +183,15 @@ same four outcomes as the final log summary:
 | `status` | Meaning |
 | :--- | :--- |
 | `success` | Results collected, and the inclusion proof check (if requested) completed |
-| `partial_check_incomplete` | Results collected, but the inclusion proof check could not complete (for example, the package list was missing or unreadable, or the output could not be written) |
+| `partial_check_incomplete` | Results collected, but the inclusion proof check could not complete (for example, the package list was missing or unreadable, the output could not be written, some splits could not be checked because log data could not be read or verified, or an archived log checkpoint failed its pinned-root check) |
 | `partial_error` | Results collected, but an unexpected error occurred afterwards, or the run was stopped (`error.reason` is `interrupted` or `terminated`) |
 | `failed` | No results collected (including unauthorized and not-connected devices, and devices stopped before results were collected) |
 
 > [!IMPORTANT]
 > `success` does **not** mean every APK was found in the transparency log. A
-> completed check records a per-split `inclusion_proof_verified` result, which
-> may be `false`, in `packages_with_inclusion_proof_signal.txt` (or
+> completed check records a per-split `inclusion_proof_verified` result
+> (`true`, `false`, or `null` with `inclusion_proof_error` when a split could
+> not be checked) in `packages_with_inclusion_proof_signal.txt` (or
 > `preinstalled_packages_with_inclusion_proof_signal.txt`) inside
 > `results_dir`. Read that file to decide whether the APKs are in the log.
 
@@ -237,7 +238,8 @@ with code `0`, but `run_finished.error` explains why.
 | `no_results` | Hubble produced no results in time | `failed` |
 | `extract_failed` | Results could not be pulled from the device | `failed` |
 | `stdin_closed` | stdin was closed while waiting for a manual Hubble install | `failed` |
-| `inclusion_proof_check_incomplete` | The inclusion proof check could not complete | `partial_check_incomplete` |
+| `inclusion_proof_check_incomplete` | The inclusion proof check could not complete (missing/corrupt input, I/O error, or unchecked splits) | `partial_check_incomplete` |
+| `pinned_root_mismatch` | An archived transparency log shard's checkpoint did not match its pinned root | `partial_check_incomplete` |
 | `unexpected_error` | An unhandled exception while processing the device | `failed` or `partial_error` |
 | `interrupted` | Ctrl-C while processing the device | `failed` or `partial_error` |
 | `terminated` | `SIGTERM` while processing the device | `failed` or `partial_error` |
@@ -293,16 +295,29 @@ python3 automate_observation.py \
 The results are written to `packages_with_inclusion_proof_signal.txt` (or
 `preinstalled_packages_with_inclusion_proof_signal.txt` when
 `--check_preinstalled_only` is specified) inside the device's results
-directory. Note that `inclusion_proof_check.py` (when invoked
-standalone or in CI) exits with code `0` whenever the check runs and writes the
-output JSON—even if individual APK splits fail their inclusion proof
+directory. Each split records `"inclusion_proof_verified"` as:
+* `true`: verified in a transparency log.
+* `false`: all applicable logs were cleanly searched and the split was not
+  found (or its Merkle proof failed in `tlog.CheckRecord`, in which case
+  `"inclusion_proof_error"` is also recorded).
+* `null`: the split could not be conclusively checked (for example, log data
+  could not be read or verified, the verifier binary could not be run, or a
+  per-split verifier crashed), with `"inclusion_proof_error"` describing why.
+
+Note that `inclusion_proof_check.py` (when invoked standalone or in CI) exits
+with code `0` whenever all splits are conclusively checked and the output JSON
+is written—even if individual APK splits are absent from the log
 (`"inclusion_proof_verified": false`)—and exits with code `1` on input errors,
-execution or I/O errors (e.g. missing/corrupt `packages.txt`), or a pinned
-checkpoint root mismatch on an archived shard.
+execution or I/O errors (e.g. missing/corrupt `packages.txt`), unchecked splits
+(partial results are still written with `null` on unchecked splits and a
+summary error is logged), or a pinned checkpoint root mismatch on an archived
+shard.
 
 Be sure to rebuild the `verifier` binary (`go build -o verifier ./cmd/verifier`
 in `verifier_tools/verify/`) so `--verifier_path` points to a build that
-enforces the pinned checkpoints for archived shards.
+enforces the pinned checkpoints (exit code `3`) and reports unreadable or
+unverifiable log data (exit code `4` and `"unchecked": true`). Detecting
+unreadable log data requires a rebuilt `verifier`.
 
 ### Pre-fetching and Local Caching (Enabled by Default)
 When `--perform_inclusion_proof_check` is specified, `automate_observation.py`
@@ -346,11 +361,17 @@ either way, including the order of packages and splits.
 For archived ECDSA P-256 shards (such as `google_1p_apk (2026/01)`):
 * If the archived shard's live checkpoint cannot be read during verification,
   `verifier` warns and falls back to its pinned root. This fallback covers only
-  an archived log's checkpoint, not its info files or any active log.
+  an archived log's checkpoint, not its info files or any active log. When an
+  active log's checkpoint cannot be read or signature-verified, or an entry
+  tile, info file, or hash tile cannot be read or validated, `verifier` exits
+  with code `4`, Uraniborg records affected splits as `null` with
+  `inclusion_proof_error`, logs a summary error, and exits with code `1`
+  (`partial_check_incomplete`).
 * If the archived shard's fetched checkpoint is validly signed but disagrees
-  with its pinned root, verification aborts immediately with exit code `1`
-  without falling back to per-split runs or writing `*_signal.txt` (and removes
-  any stale `*_signal.txt` from an earlier standalone run). Because most real
+  with its pinned root, `verifier` exits with code `3` and verification aborts
+  immediately with exit code `1` (`pinned_root_mismatch` in `--events`) without
+  falling back to per-split runs or writing `*_signal.txt` (and removes any
+  stale `*_signal.txt` from an earlier standalone run). Because most real
   devices include packages absent from `2026/02` that fall through to `2026/01`,
   a `2026/01` pin mismatch blocks the inclusion proof check for nearly every
   device and discards `2026/02` results.

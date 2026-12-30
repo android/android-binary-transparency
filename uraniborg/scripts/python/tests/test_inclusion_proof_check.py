@@ -37,7 +37,7 @@ import inclusion_proof_check
 _SCRIPT = os.path.abspath(os.path.join(
     os.path.dirname(__file__), "..", "inclusion_proof_check.py"))
 _OK = (0, "OK. inclusion check success!", "")
-_NOT_FOUND = (1, "", "inclusion check failed")
+_NOT_FOUND = (1, "", "FAILURE: payload not verified in any log")
 
 
 @pytest.fixture
@@ -994,17 +994,24 @@ def test_perform_inclusion_proof_check_batch_verifier_cannot_run(
 
   with mock.patch("subprocess.Popen", wraps=subprocess.Popen) as popen:
     assert inclusion_proof_check.perform_inclusion_proof_check(
-        str(verifier), str(packages_file), logger, prefetch=False)
+        str(verifier), str(packages_file), logger, prefetch=False) is False
 
-  assert set(_results_by_hash(tmp_path).values()) == {False}
+  assert set(_results_by_hash(tmp_path).values()) == {None}
   assert len(_results_by_hash(tmp_path)) == 6
+  result_json = json.loads(
+      (tmp_path / inclusion_proof_check.OUTPUT_FILENAME).read_text())
+  for pkg in result_json["packages"]:
+    for split in pkg["splits"]:
+      assert split["inclusion_proof_verified"] is None
+      assert "cannot run verifier" in split["inclusion_proof_error"]
   # Tried once, in batch mode, not once more per split.
   assert popen.call_count == 1
   errors = [r.getMessage() for r in caplog.records
             if r.levelno == logging.ERROR]
-  assert len(errors) == 1
+  assert len(errors) == 2
   assert errors[0].startswith("Cannot run verifier `{}`".format(verifier))
-  assert errors[0].endswith("Marking 6 split(s) as not verified.")
+  assert errors[0].endswith("Marking 6 split(s) as unchecked.")
+  assert "6 of 6 APK split(s) could not be checked" in errors[1]
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
@@ -1267,6 +1274,330 @@ def test_main_exits_one_on_pinned_root_mismatch(
       inclusion_proof_check.main()
   assert exc_info.value.code == 1
   assert not (tmp_path / inclusion_proof_check.OUTPUT_FILENAME).exists()
+
+
+@mock.patch("subprocess.run")
+def test_prefetch_log_entries_logs_error_on_pin_mismatch_exit_code_and_fails_open(
+    mock_run: mock.MagicMock, logger: logging.Logger,
+    caplog: pytest.LogCaptureFixture
+):
+  mock_run.return_value = mock.Mock(returncode=3)
+  with caplog.at_level(logging.INFO, logger=logger.name):
+    ok = inclusion_proof_check.prefetch_log_entries("/path/to/verifier", logger)
+  assert ok is False
+  errors = [r.getMessage() for r in caplog.records
+            if r.levelno == logging.ERROR]
+  assert len(errors) == 1
+  assert "pinned checkpoint root mismatch" in errors[0]
+
+
+@pytest.mark.parametrize("stderr", [_PIN_MISMATCH_STDERR, ""])
+def test_exit_code_3_pin_mismatch_in_batch_and_run_verifier(
+    tmp_path: Path, logger: logging.Logger, stderr: str
+):
+  payload_file = tmp_path / "payload.txt"
+  payload_file.write_text("hash\nSHA256(APK)\ncom.example\n1\n")
+  with mock.patch("subprocess.Popen", _fake_popen(lambda cmd: (3, "", stderr))):
+    with pytest.raises(inclusion_proof_check.PinnedRootMismatchError):
+      inclusion_proof_check.run_verifier(
+          "/path/to/verifier", str(payload_file), logger)
+
+  packages_file = _write_packages(tmp_path / "packages.txt", _many_packages())
+  with mock.patch(
+      "subprocess.Popen",
+      _fake_popen(lambda cmd: pytest.fail("unexpected per-split fallback"),
+                  lambda cmd: (3, [], stderr))) as popen:
+    ok = inclusion_proof_check.perform_inclusion_proof_check(
+        "/path/to/verifier", str(packages_file), logger, prefetch=False)
+  assert ok is False
+  assert _split_cmds(popen) == []
+  assert not (tmp_path / inclusion_proof_check.OUTPUT_FILENAME).exists()
+
+
+def test_perform_inclusion_proof_check_raise_on_pin_mismatch(
+    tmp_path: Path, logger: logging.Logger, caplog: pytest.LogCaptureFixture
+):
+  packages_file = _write_packages(tmp_path / "packages.txt", _many_packages())
+  stale_output = tmp_path / inclusion_proof_check.OUTPUT_FILENAME
+  stale_output.write_text(json.dumps({"source": "packages.txt", "packages": []}))
+
+  with caplog.at_level(logging.INFO, logger=logger.name):
+    with mock.patch(
+        "subprocess.Popen",
+        _fake_popen(lambda cmd: pytest.fail("per-split run"),
+                    lambda cmd: (3, [], _PIN_MISMATCH_STDERR))):
+      with pytest.raises(inclusion_proof_check.PinnedRootMismatchError,
+                         match="pinned checkpoint root mismatch"):
+        inclusion_proof_check.perform_inclusion_proof_check(
+            "/path/to/verifier", str(packages_file), logger, prefetch=False,
+            raise_on_pin_mismatch=True)
+
+  assert not stale_output.exists()
+  errors = [r.getMessage() for r in caplog.records
+            if r.levelno == logging.ERROR]
+  assert len(errors) == 1
+
+
+def test_perform_inclusion_proof_check_batch_unchecked_splits(
+    tmp_path: Path, logger: logging.Logger, caplog: pytest.LogCaptureFixture
+):
+  packages_file = _write_packages(tmp_path / "packages.txt", _many_packages())
+  reason = ("could not search all logs: google_1p_apk (2026/02 Tessera): "
+            "could not read or verify checkpoint: HTTP 500")
+
+  def batch_for(cmd):
+    payloads = _batch_payloads(cmd)
+    lines = []
+    for i, p in enumerate(payloads):
+      if p.split("\n")[0].endswith("-ok"):
+        lines.append(_batch_result(i, True, log="google_1p_apk (2026/01)"))
+      else:
+        lines.append(_batch_result(i, False, unchecked=True, error=reason))
+    return 4, lines, ""
+
+  with caplog.at_level(logging.INFO, logger=logger.name):
+    with mock.patch(
+        "subprocess.Popen",
+        _fake_popen(lambda cmd: pytest.fail("unexpected per-split fallback"),
+                    batch_for)) as popen:
+      ok = inclusion_proof_check.perform_inclusion_proof_check(
+          "/path/to/verifier", str(packages_file), logger, prefetch=False)
+
+  assert ok is False
+  assert _split_cmds(popen) == []
+  output_file = tmp_path / inclusion_proof_check.OUTPUT_FILENAME
+  assert output_file.exists()
+  result_json = json.loads(output_file.read_text())
+  by_hash = {
+      s["hash"]: s for p in result_json["packages"] for s in p["splits"]
+  }
+  for h in ("z1-ok", "a-ok", "m0-ok"):
+    assert by_hash[h]["inclusion_proof_verified"] is True
+    assert "inclusion_proof_error" not in by_hash[h]
+  for h in ("z0", "z2", "m1"):
+    assert by_hash[h]["inclusion_proof_verified"] is None
+    assert by_hash[h]["inclusion_proof_error"] == reason
+
+  # Single summary ERROR (no per-split warning spam).
+  warnings = [r.getMessage() for r in caplog.records
+              if r.levelno == logging.WARNING]
+  assert not any("Inclusion proof failed" in w or reason in w for w in warnings)
+  errors = [r.getMessage() for r in caplog.records
+            if r.levelno == logging.ERROR]
+  assert len(errors) == 1
+  assert "3 of 6 APK split(s) could not be checked" in errors[0]
+  assert reason in errors[0]
+
+
+def test_perform_inclusion_proof_check_caps_summary_error_causes_to_three(
+    tmp_path: Path, logger: logging.Logger, caplog: pytest.LogCaptureFixture
+):
+  packages_file = _write_packages(tmp_path / "packages.txt", _many_packages())
+
+  def batch_for(cmd):
+    payloads = _batch_payloads(cmd)
+    lines = [
+        _batch_result(
+            i, False, unchecked=True,
+            error=f"error in tlog.ProveRecord: tile fetch error for index {i}")
+        for i in range(len(payloads))
+    ]
+    return 4, lines, ""
+
+  with caplog.at_level(logging.INFO, logger=logger.name):
+    with mock.patch(
+        "subprocess.Popen",
+        _fake_popen(lambda cmd: pytest.fail("per-split run"), batch_for)):
+      ok = inclusion_proof_check.perform_inclusion_proof_check(
+          "/path/to/verifier", str(packages_file), logger, prefetch=False)
+
+  assert ok is False
+  errors = [r.getMessage() for r in caplog.records
+            if r.levelno == logging.ERROR]
+  assert len(errors) == 1
+  assert "index 0" in errors[0]
+  assert "index 1" in errors[0]
+  assert "index 2" in errors[0]
+  assert "index 3" not in errors[0]
+  assert "and 3 more" in errors[0]
+  # Full per-split reasons are still preserved in the results file.
+  result_json = json.loads(
+      (tmp_path / inclusion_proof_check.OUTPUT_FILENAME).read_text())
+  errors_in_file = [
+      s["inclusion_proof_error"]
+      for p in result_json["packages"] for s in p["splits"]
+  ]
+  assert any("index 5" in e for e in errors_in_file)
+
+
+def test_perform_inclusion_proof_check_batch_check_record_error_stays_false(
+    tmp_path: Path, logger: logging.Logger
+):
+  packages_file = _write_packages(tmp_path / "packages.txt", [{
+      "name": "com.example.badproof",
+      "versionCode": 1,
+      "splits": [{"hash": "badhash"}],
+  }])
+  err_msg = "inclusion check error in tlog.CheckRecord for log tessera: mismatch"
+
+  with mock.patch(
+      "subprocess.Popen",
+      _fake_popen(lambda cmd: pytest.fail("per-split run"),
+                  lambda cmd: (0, [_batch_result(0, False, error=err_msg)], ""))):
+    ok = inclusion_proof_check.perform_inclusion_proof_check(
+        "/path/to/verifier", str(packages_file), logger, prefetch=False)
+
+  assert ok is True
+  result_json = json.loads(
+      (tmp_path / inclusion_proof_check.OUTPUT_FILENAME).read_text())
+  split = result_json["packages"][0]["splits"][0]
+  assert split["inclusion_proof_verified"] is False
+  assert split["inclusion_proof_error"] == err_msg
+
+
+@pytest.mark.parametrize("verifier_result, want_verified, want_ok, err_substr", [
+    ((4, "", "2026/12/30 09:00:00 ERROR FAILURE: could not search all logs: HTTP 500\n"),
+     None, False, "FAILURE: could not search all logs: HTTP 500"),
+    ((2, "", "panic: runtime error: slice bounds out of range\n\n"
+             "goroutine 1 [running]:\n"
+             "main.main()\n"
+             "\t/src/crash.go:3 +0x114\n"),
+     None, False, "panic: runtime error: slice bounds out of range"),
+    ((2, "", "fatal error: runtime: out of memory\n\n"
+             "runtime stack:\n"
+             "runtime.throw(...)\n"
+             "\t/usr/local/go/src/runtime/panic.go:100 +0x40\n"),
+     None, False, "fatal error: runtime: out of memory"),
+    ((1, "", "unexpected unknown failure\n"),
+     None, False, "unexpected unknown failure"),
+    ((1, "", "2026/12/30 09:00:00 ERROR FAILURE: inclusion check error in tlog.CheckRecord for log legacy: bad proof\n"),
+     False, True, "FAILURE: inclusion check error in tlog.CheckRecord"),
+], ids=["exit_4_unreadable", "exit_2_panic", "exit_2_fatal_error", "exit_1_unknown", "check_record_error"])
+def test_per_split_fallback_verdict_allow_list(
+    tmp_path: Path, logger: logging.Logger,
+    verifier_result, want_verified, want_ok, err_substr
+):
+  packages_file = _write_packages(tmp_path / "packages.txt", [{
+      "name": "com.example.app",
+      "versionCode": 1,
+      "splits": [{"hash": "h1"}],
+  }])
+
+  with mock.patch("subprocess.Popen", _fake_popen(lambda cmd: verifier_result)):
+    ok = inclusion_proof_check.perform_inclusion_proof_check(
+        "/path/to/verifier", str(packages_file), logger, prefetch=False)
+
+  assert ok is want_ok
+  result_json = json.loads(
+      (tmp_path / inclusion_proof_check.OUTPUT_FILENAME).read_text())
+  split = result_json["packages"][0]["splits"][0]
+  assert split["inclusion_proof_verified"] is want_verified
+  assert err_substr in split["inclusion_proof_error"]
+  assert "2026/12/30" not in split["inclusion_proof_error"]
+  assert "crash.go" not in split["inclusion_proof_error"]
+  assert "panic.go" not in split["inclusion_proof_error"]
+
+
+def test_per_split_fallback_deduplicates_timestamped_failures(
+    tmp_path: Path, logger: logging.Logger, caplog: pytest.LogCaptureFixture
+):
+  packages_file = _write_packages(tmp_path / "packages.txt", _many_packages())
+  counter = iter(range(1, 20))
+
+  def result_for(cmd):
+    sec = next(counter)
+    return (
+        4, "",
+        f"2026/12/30 09:00:{sec:02d} ERROR FAILURE: could not search all logs: HTTP 500\n",
+    )
+
+  with caplog.at_level(logging.INFO, logger=logger.name):
+    with mock.patch("subprocess.Popen", _fake_popen(result_for)):
+      ok = inclusion_proof_check.perform_inclusion_proof_check(
+          "/path/to/verifier", str(packages_file), logger, prefetch=False)
+
+  assert ok is False
+  errors = [r.getMessage() for r in caplog.records
+            if r.levelno == logging.ERROR]
+  assert len(errors) == 1
+  assert "6 of 6 APK split(s) could not be checked" in errors[0]
+  assert "and " not in errors[0]
+  assert "2026/12/30" not in errors[0]
+  result_json = json.loads(
+      (tmp_path / inclusion_proof_check.OUTPUT_FILENAME).read_text())
+  recorded_errors = {
+      s["inclusion_proof_error"]
+      for p in result_json["packages"] for s in p["splits"]
+  }
+  assert recorded_errors == {"FAILURE: could not search all logs: HTTP 500"}
+
+
+def test_perform_inclusion_proof_check_batch_exit_4_leftovers_marked_unchecked_no_fallback(
+    tmp_path: Path, logger: logging.Logger
+):
+  packages_file = _write_packages(tmp_path / "packages.txt", _many_packages())
+
+  def batch_for(cmd):
+    # Only emit 1 of 6 splits, then exit 4 (log unreadable).
+    return (
+        4,
+        [_batch_result(1, True, log="google_1p_apk (2026/02 Tessera)")],
+        "2026/12/30 09:00:00 WARN Verified payloads with incomplete log data\n",
+    )
+
+  with mock.patch(
+      "subprocess.Popen",
+      _fake_popen(lambda cmd: pytest.fail("unexpected per-split fallback"),
+                  batch_for)) as popen:
+    ok = inclusion_proof_check.perform_inclusion_proof_check(
+        "/path/to/verifier", str(packages_file), logger, prefetch=False)
+
+  assert ok is False
+  assert _split_cmds(popen) == []
+  result_json = json.loads(
+      (tmp_path / inclusion_proof_check.OUTPUT_FILENAME).read_text())
+  by_hash = {
+      s["hash"]: s for p in result_json["packages"] for s in p["splits"]
+  }
+  assert by_hash["z1-ok"]["inclusion_proof_verified"] is True
+  assert "inclusion_proof_error" not in by_hash["z1-ok"]
+  for h in ("z0", "z2", "a-ok", "m0-ok", "m1"):
+    assert by_hash[h]["inclusion_proof_verified"] is None
+    assert by_hash[h]["inclusion_proof_error"]
+
+
+def test_main_exits_one_on_unchecked_splits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+  packages_file = _write_packages(tmp_path / "packages.txt", [{
+      "name": "com.google.android.gm",
+      "versionCode": 123,
+      "splits": [{"hash": "abc123hash"}],
+  }])
+  monkeypatch.setattr(
+      sys,
+      "argv",
+      [
+          "inclusion_proof_check.py",
+          f"--packages_file={packages_file}",
+          "--verifier_path=/path/to/verifier",
+          "--no_prefetch",
+      ],
+  )
+  with mock.patch(
+      "subprocess.Popen",
+      _fake_popen(
+          lambda cmd: pytest.fail("per-split run"),
+          lambda cmd: (
+              4, [_batch_result(0, False, unchecked=True, error="log offline")],
+              ""))):
+    with pytest.raises(SystemExit) as exc_info:
+      inclusion_proof_check.main()
+  assert exc_info.value.code == 1
+  output_file = tmp_path / inclusion_proof_check.OUTPUT_FILENAME
+  assert output_file.exists()
+  result_json = json.loads(output_file.read_text())
+  assert result_json["packages"][0]["splits"][0]["inclusion_proof_verified"] is None
 
 
 if __name__ == "__main__":
