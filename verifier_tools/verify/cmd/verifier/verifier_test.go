@@ -143,11 +143,25 @@ func TestGoogle1PCodeCheckpointSignatureVerification(t *testing.T) {
 }
 
 func TestPinnedRootMismatchErrorString(t *testing.T) {
-	// uraniborg/scripts/python/inclusion_proof_check.py matches this exact
-	// substring on stderr to abort verification without falling back.
-	const want = "pinned checkpoint root mismatch"
-	if got := errPinnedRootMismatch.Error(); got != want {
-		t.Errorf("errPinnedRootMismatch.Error() = %q, want %q", got, want)
+	// uraniborg/scripts/python/inclusion_proof_check.py relies on these exact
+	// exit codes and stderr strings; keep both sides in sync.
+	if ExitCodePinnedRootMismatch != 3 {
+		t.Errorf("ExitCodePinnedRootMismatch = %d, want 3", ExitCodePinnedRootMismatch)
+	}
+	if ExitCodeLogUnreadable != 4 {
+		t.Errorf("ExitCodeLogUnreadable = %d, want 4", ExitCodeLogUnreadable)
+	}
+	const wantMismatch = "pinned checkpoint root mismatch"
+	if got := errPinnedRootMismatch.Error(); got != wantMismatch {
+		t.Errorf("errPinnedRootMismatch.Error() = %q, want %q", got, wantMismatch)
+	}
+	const wantNotVerified = "FAILURE: payload not verified in any log"
+	if msgPayloadNotVerifiedInAnyLog != wantNotVerified {
+		t.Errorf("msgPayloadNotVerifiedInAnyLog = %q, want %q", msgPayloadNotVerifiedInAnyLog, wantNotVerified)
+	}
+	const wantCheckRecord = "inclusion check error in tlog.CheckRecord"
+	if msgCheckRecordErrorPrefix != wantCheckRecord {
+		t.Errorf("msgCheckRecordErrorPrefix = %q, want %q", msgCheckRecordErrorPrefix, wantCheckRecord)
 	}
 }
 

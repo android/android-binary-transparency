@@ -118,13 +118,37 @@ func (h HashReader) ReadHashes(indices []int64) ([]tlog.Hash, error) {
 // BinaryInfosIndex returns a map from payload to its index in the
 // transparency log according to the `binaryInfoFilename` value.
 func BinaryInfosIndex(logBaseURL string, binaryInfoFilename string, treeSize int64) (map[string]int64, error) {
-	b, err := readCachedInfoFile(logBaseURL, binaryInfoFilename, treeSize)
-	if err != nil {
-		return nil, err
-	}
+	m, _, err := BinaryInfosIndexWithCount(logBaseURL, binaryInfoFilename, treeSize)
+	return m, err
+}
 
-	binaryInfos := string(b)
-	return parseBinaryInfosIndex(binaryInfos, binaryInfoFilename)
+// BinaryInfosIndexWithCount returns the parsed payload-to-index map and the
+// total number of raw records in the info file (before duplicate payloads are
+// merged into the map).
+func BinaryInfosIndexWithCount(logBaseURL string, binaryInfoFilename string, treeSize int64) (map[string]int64, int64, error) {
+	b, count, err := loadCachedInfoFileContext(context.Background(), logBaseURL, binaryInfoFilename, treeSize)
+	if err != nil {
+		return nil, 0, err
+	}
+	m, _, err := parseBinaryInfosIndex(string(b), binaryInfoFilename)
+	return m, count, err
+}
+
+// EvictCachedInfoFiles removes cached legacy info files for the given log URL,
+// filenames, and treeSize so a truncated or invalid snapshot is not reused on
+// subsequent runs.
+func EvictCachedInfoFiles(logBaseURL string, filenames []string, treeSize int64) {
+	abtCacheDir, err := CacheDir()
+	if err != nil {
+		return
+	}
+	targetDir := filepath.Join(abtCacheDir, LogDirFromURL(logBaseURL))
+	for _, filename := range filenames {
+		cachePath := filepath.Join(targetDir, fmt.Sprintf("%s_%d", filename, treeSize))
+		if err := os.Remove(cachePath); err == nil {
+			slog.Warn("Evicted cached info file", "path", cachePath)
+		}
+	}
 }
 
 const defaultHTTPTimeout = 5 * time.Minute
@@ -187,45 +211,59 @@ func LogDirFromURL(logBaseURL string) string {
 	return filepath.FromSlash(p)
 }
 
-func readCachedInfoFile(logBaseURL string, binaryInfoFilename string, treeSize int64) ([]byte, error) {
-	return readCachedInfoFileContext(context.Background(), logBaseURL, binaryInfoFilename, treeSize)
-}
+func loadCachedInfoFileContext(ctx context.Context, logBaseURL string, binaryInfoFilename string, treeSize int64) ([]byte, int64, error) {
+	downloadAndValidate := func() ([]byte, int64, error) {
+		slog.Info("Downloading new info file", "url", logBaseURL+"/"+binaryInfoFilename)
+		b, err := readFromURLContext(ctx, logBaseURL, binaryInfoFilename)
+		if err != nil {
+			return nil, 0, err
+		}
+		count, err := countBinaryInfos(b, binaryInfoFilename)
+		if err != nil {
+			return nil, 0, err
+		}
+		return b, count, nil
+	}
 
-func readCachedInfoFileContext(ctx context.Context, logBaseURL string, binaryInfoFilename string, treeSize int64) ([]byte, error) {
 	abtCacheDir, err := CacheDir()
 	if err != nil {
 		slog.Warn("Failed to get cache dir, falling back to direct download", "error", err)
-		return readFromURLContext(ctx, logBaseURL, binaryInfoFilename)
+		return downloadAndValidate()
 	}
 
 	logDir := LogDirFromURL(logBaseURL)
 	targetDir := filepath.Join(abtCacheDir, logDir)
 	if err := os.MkdirAll(targetDir, 0755); err != nil {
 		slog.Warn("Failed to create cache dir, falling back to direct download", "error", err)
-		return readFromURLContext(ctx, logBaseURL, binaryInfoFilename)
+		return downloadAndValidate()
 	}
 
 	cacheFilename := fmt.Sprintf("%s_%d", binaryInfoFilename, treeSize)
 	cachePath := filepath.Join(targetDir, cacheFilename)
 
-	// Try reading from cache
+	// Try reading from cache, evicting and re-downloading if unparseable.
 	if b, err := os.ReadFile(cachePath); err == nil {
-		slog.Debug("Loaded info file from local cache", "path", cachePath)
-		return b, nil
+		if count, parseErr := countBinaryInfos(b, binaryInfoFilename); parseErr == nil {
+			slog.Debug("Loaded info file from local cache", "path", cachePath)
+			return b, count, nil
+		} else {
+			slog.Warn("Evicting invalid cached info file", "path", cachePath, "error", parseErr)
+			_ = os.Remove(cachePath)
+		}
 	}
 
-	// Cache miss, download from URL
-	slog.Info("Downloading new info file", "url", logBaseURL+"/"+binaryInfoFilename)
-	b, err := readFromURLContext(ctx, logBaseURL, binaryInfoFilename)
+	// Cache miss: download and validate before writing to cache so an HTML error
+	// page, empty body, or corrupt response never poisons subsequent runs.
+	b, count, err := downloadAndValidate()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	// Save to cache atomically
 	tmpFile, err := os.CreateTemp(targetDir, cacheFilename+".*.tmp")
 	if err != nil {
 		slog.Warn("Failed to create cache tmp file", "error", err)
-		return b, nil
+		return b, count, nil
 	}
 	tmpPath := tmpFile.Name()
 
@@ -236,17 +274,17 @@ func readCachedInfoFileContext(ctx context.Context, logBaseURL string, binaryInf
 	if _, err := tmpFile.Write(b); err != nil {
 		slog.Warn("Failed to write to cache tmp file", "error", err)
 		tmpFile.Close()
-		return b, nil
+		return b, count, nil
 	}
 	if err := tmpFile.Close(); err != nil {
 		slog.Warn("Failed to close cache tmp file", "error", err)
-		return b, nil
+		return b, count, nil
 	}
 
 	slog.Info("Renaming cache file", "from", tmpPath, "to", cachePath)
 	if err := os.Rename(tmpPath, cachePath); err != nil {
 		slog.Warn("Failed to move cache file to final destination", "error", err)
-		return b, nil
+		return b, count, nil
 	}
 
 	slog.Debug("Saved info file to local cache", "path", cachePath)
@@ -294,22 +332,40 @@ func readCachedInfoFileContext(ctx context.Context, logBaseURL string, binaryInf
 		}
 	}
 
-	return b, nil
+	return b, count, nil
 }
 
-func parseBinaryInfosIndex(binaryInfos string, binaryInfoFilename string) (map[string]int64, error) {
+// countBinaryInfos validates an info file and counts its records without
+// copying the file or building a payload map.
+func countBinaryInfos(b []byte, name string) (int64, error) {
+	var n int64
+	for more := true; more; n++ {
+		var rec []byte
+		rec, b, more = bytes.Cut(b, []byte("\n\n"))
+		idx, _, ok := bytes.Cut(rec, []byte("\n"))
+		if !ok {
+			return 0, fmt.Errorf("missing newline, malformed %s", name)
+		}
+		if _, err := strconv.ParseInt(string(idx), 10, 64); err != nil {
+			return 0, fmt.Errorf("failed to convert %q to int64", idx)
+		}
+	}
+	return n, nil
+}
+
+func parseBinaryInfosIndex(binaryInfos string, binaryInfoFilename string) (map[string]int64, int64, error) {
 	m := make(map[string]int64)
 
 	infosStr := strings.Split(binaryInfos, "\n\n")
 	for _, infoStr := range infosStr {
 		pieces := strings.SplitN(infoStr, "\n", 2)
 		if len(pieces) != 2 {
-			return nil, fmt.Errorf("missing newline, malformed %s", binaryInfoFilename)
+			return nil, 0, fmt.Errorf("missing newline, malformed %s", binaryInfoFilename)
 		}
 
 		idx, err := strconv.ParseInt(pieces[0], 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("failed to convert %q to int64", pieces[0])
+			return nil, 0, fmt.Errorf("failed to convert %q to int64", pieces[0])
 		}
 
 		// Ensure that each log entry does not have extraneous whitespace, but
@@ -318,7 +374,7 @@ func parseBinaryInfosIndex(binaryInfos string, binaryInfoFilename string) (map[s
 		m[logEntry] = idx
 	}
 
-	return m, nil
+	return m, int64(len(infosStr)), nil
 }
 
 func readFromURL(base, suffix string) ([]byte, error) {
@@ -388,6 +444,17 @@ func ParseEntryBundle(data []byte) ([][]byte, error) {
 	return entries, nil
 }
 
+func validateEntryBundle(data []byte, expectedWidth int) ([][]byte, error) {
+	entries, err := ParseEntryBundle(data)
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) != expectedWidth {
+		return nil, fmt.Errorf("entry bundle has %d entries, want %d", len(entries), expectedWidth)
+	}
+	return entries, nil
+}
+
 func readCachedEntryTile(logBaseURL string, tileN int64, w int) ([]byte, error) {
 	return readCachedEntryTileContext(context.Background(), logBaseURL, tileN, w)
 }
@@ -402,7 +469,13 @@ func readCachedEntryTileContext(ctx context.Context, logBaseURL string, tileN in
 		if err != nil {
 			// Fallback to tiles/entries/ if tile/entries/ fails
 			altPath := "tiles/entries/" + strings.TrimPrefix(entryPath, "tile/entries/")
-			return readFromURLContext(ctx, logBaseURL, altPath)
+			b, err = readFromURLContext(ctx, logBaseURL, altPath)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if _, err := validateEntryBundle(b, w); err != nil {
+			return nil, fmt.Errorf("invalid entry tile %d (width %d): %w", tileN, w, err)
 		}
 		return b, nil
 	}
@@ -412,8 +485,13 @@ func readCachedEntryTileContext(ctx context.Context, logBaseURL string, tileN in
 
 	// Try reading from cache
 	if b, err := os.ReadFile(cachePath); err == nil {
-		slog.Debug("Loaded entry tile from local cache", "path", cachePath)
-		return b, nil
+		if _, err := validateEntryBundle(b, w); err == nil {
+			slog.Debug("Loaded entry tile from local cache", "path", cachePath)
+			return b, nil
+		} else {
+			slog.Warn("Evicting invalid cached entry tile", "path", cachePath, "error", err)
+			_ = os.Remove(cachePath)
+		}
 	}
 
 	// Cache miss, download from URL
@@ -426,6 +504,12 @@ func readCachedEntryTileContext(ctx context.Context, logBaseURL string, tileN in
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	// Validate before caching so a short, empty, or corrupt download never
+	// poisons subsequent runs.
+	if _, err := validateEntryBundle(b, w); err != nil {
+		return nil, fmt.Errorf("invalid entry tile %d (width %d): %w", tileN, w, err)
 	}
 
 	// Save to cache atomically
@@ -475,16 +559,26 @@ func isEntryTileCached(logBaseURL string, tileN int64, w int) bool {
 	}
 	logDir := LogDirFromURL(logBaseURL)
 	cachePath := filepath.Join(abtCacheDir, logDir, filepath.FromSlash(EntryTilePath(tileN, w)))
-	info, err := os.Stat(cachePath)
-	return err == nil && !info.IsDir() && info.Size() > 0
+	b, err := os.ReadFile(cachePath)
+	if err != nil {
+		return false
+	}
+	if _, err := validateEntryBundle(b, w); err != nil {
+		slog.Warn("Evicting invalid cached entry tile", "path", cachePath, "error", err)
+		_ = os.Remove(cachePath)
+		return false
+	}
+	return true
 }
 
 // DefaultTesseraFetchConcurrency is the default number of concurrent workers used by FetchAllTesseraEntries.
 const DefaultTesseraFetchConcurrency = 16
 
-// FetchAllLegacyEntries downloads and caches all specified legacy binary info files
-// (e.g. package_info.txt, package_info2.txt) for the given log URL and tree size.
-// Files already present in the local cache are loaded without re-downloading.
+// FetchAllLegacyEntries downloads, validates, and caches all specified legacy
+// binary info files (e.g. package_info.txt, package_info2.txt) for the given
+// log URL and tree size. Files already present in the local cache are validated
+// without re-downloading. If the combined record count across all files is
+// smaller than treeSize, the cached files are evicted and an error is returned.
 func FetchAllLegacyEntries(ctx context.Context, logBaseURL string, filenames []string, treeSize int64) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -492,12 +586,18 @@ func FetchAllLegacyEntries(ctx context.Context, logBaseURL string, filenames []s
 	if treeSize <= 0 {
 		return fmt.Errorf("invalid treeSize %d for legacy entries", treeSize)
 	}
+	var totalRecords int64
 	for _, filename := range filenames {
 		slog.Info("Fetching legacy info file", "url", logBaseURL, "file", filename, "treeSize", treeSize)
-		_, err := readCachedInfoFileContext(ctx, logBaseURL, filename, treeSize)
+		_, count, err := loadCachedInfoFileContext(ctx, logBaseURL, filename, treeSize)
 		if err != nil {
 			return fmt.Errorf("failed to fetch legacy info file %s: %w", filename, err)
 		}
+		totalRecords += count
+	}
+	if totalRecords < treeSize {
+		EvictCachedInfoFiles(logBaseURL, filenames, treeSize)
+		return fmt.Errorf("legacy info files for %s have %d records, want at least %d", logBaseURL, totalRecords, treeSize)
 	}
 	return nil
 }
@@ -654,7 +754,7 @@ func TesseraFindPayloadIndices(logBaseURL string, treeSize int64, targetPayloads
 			return found, fmt.Errorf("failed to fetch entry tile %d (width %d): %w", tileN, w, err)
 		}
 
-		entries, err := ParseEntryBundle(b)
+		entries, err := validateEntryBundle(b, w)
 		if err != nil {
 			return found, fmt.Errorf("failed to parse entry tile %d: %w", tileN, err)
 		}

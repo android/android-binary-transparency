@@ -67,15 +67,26 @@ One JSON result per payload is written to stdout, as soon as it is known (so not
 ```
 {"index":0,"verified":true,"log":"google_1p_apk (2026/02 Tessera)"}
 {"index":2,"verified":false,"error":"inclusion check error in tlog.CheckRecord ..."}
+{"index":3,"verified":false,"unchecked":true,"error":"could not search all logs: ..."}
 {"index":1,"verified":false}
 ```
-`error` is set if a payload was found in a log but its inclusion proof failed; a payload that is in no log has neither `log` nor `error`. The exit code is 0 once every result has been written, whether or not the payloads verified, and 1 if the input cannot be read, the run is interrupted, or an archived log's checkpoint does not match its pinned root (in which case some payloads have no result).
+`error` is set if a payload was found in a log but its inclusion proof failed, or if one or more logs could not be read or verified. `unchecked: true` is set whenever a payload could not be conclusively checked (for example, an active log's checkpoint could not be read or signature-verified, an entry tile was unreadable, short, or empty, an info file could not be loaded, or a hash tile could not be fetched). A payload that was cleanly searched across all applicable logs and found in none has neither `log`, `unchecked`, nor `error`.
+
+#### Exit Codes
+
+| Exit Code | Meaning |
+| --- | --- |
+| `0` | Success: entries synced (`--fetch_entries`), payload verified (`--payload_path`), or all batch payloads cleanly checked (`--payloads_path`, whether or not verified). |
+| `1` | General failure: payload cleanly not in any log (`--payload_path`), cryptographic Merkle proof mismatch, unreadable input, I/O error, or interrupted run. |
+| `2` | Flag parse error or Go runtime panic. |
+| `3` | Pinned checkpoint root mismatch on an archived shard (all three CLI modes). |
+| `4` | Log data could not be read or verified (`--payload_path` and `--payloads_path`; in batch mode, all JSONL results are still written first with `"unchecked": true` on affected payloads). |
 
 #### Pinned Checkpoints for Archived Shards
 
 The four sealed ECDSA P-256 shards (`google_1p_apk (2026/01)`, `mainline_module (2026/01)`, `google_1p_code (2026/01)`, and `google_1p_code (legacy)`) have pinned tree sizes and root hashes compiled into `verifier`:
-  * If a validly signed checkpoint fetched from an archived shard does not match its pinned tree size and root hash, `verifier` hard-fails immediately with exit code `1` (without emitting remaining payloads as not found). Note that on most real devices, packages absent from `2026/02` fall through to `2026/01`, so a `2026/01` pin mismatch aborts the batch run. Results already written to stdout remain valid, but payloads that were not yet resolved get no result.
-  * During verification (`--payload_path` and `--payloads_path`), if an archived shard's live checkpoint cannot be read or signature-verified, `verifier` warns and falls back to the pinned root so inclusion proofs still verify against the pinned trust anchor. This fallback covers only an archived log's checkpoint, not its info files or any active log.
+  * If a validly signed checkpoint fetched from an archived shard does not match its pinned tree size and root hash, `verifier` hard-fails immediately with exit code `3` (without emitting remaining payloads as not found). Note that on most real devices, packages absent from `2026/02` fall through to `2026/01`, so a `2026/01` pin mismatch aborts the batch run. Results already written to stdout remain valid, but payloads that were not yet resolved get no result.
+  * During verification (`--payload_path` and `--payloads_path`), if an archived shard's live checkpoint cannot be read or signature-verified, `verifier` warns and falls back to the pinned root so inclusion proofs still verify against the pinned trust anchor. This fallback covers only an archived log's checkpoint, not its info files or any active log. When an active log's checkpoint cannot be read or signature-verified, or an entry tile, info file, or hash tile cannot be read or validated, affected payloads are reported with `"unchecked": true` and `"error"` and `verifier` exits with code `4` instead of reporting them as not found.
 
 ### Pre-fetching & Offline Cache Mode
 
@@ -84,7 +95,7 @@ To pre-fetch and locally cache all entry tiles or legacy info files up to the cu
 $ ./verifier --log_type=<log_type> --fetch_entries [--concurrency=16] [--cache_dir=<path>]
 ```
 
-For archived ECDSA P-256 shards, `--fetch_entries` verifies the fetched checkpoint against the pinned tree size and root hash and exits with code `1` if the checkpoint is unreadable or does not match its pin.
+For archived ECDSA P-256 shards, `--fetch_entries` verifies the fetched checkpoint against the pinned tree size and root hash and exits with code `3` on a pin mismatch (or code `1` if the checkpoint or entries are unreadable).
 
 This enables:
   * **Fast, zero-network verifications:** Subsequent verification runs read directly from local cache without multiple HTTP round trips.

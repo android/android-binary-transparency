@@ -24,7 +24,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from typing import Callable, NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional, Tuple
 
 import termination
 
@@ -42,23 +42,69 @@ DEFAULT_PREFETCH_TIMEOUT = 600
 _BATCH_UNSUPPORTED_EXIT_CODE = 2
 _BATCH_UNSUPPORTED_MESSAGE = "flag provided but not defined: -payloads_path"
 
-# Substring emitted by `verifier` on stderr when an archived transparency log
-# shard's fetched checkpoint does not match its pinned tree size and root hash.
-# Matches `errPinnedRootMismatch` in verifier_tools/verify/cmd/verifier/verifier.go;
-# keep both files in sync if this message ever changes.
+# Process exit codes and messages defined in
+# verifier_tools/verify/cmd/verifier/verifier.go; keep both files in sync.
+_PINNED_ROOT_MISMATCH_EXIT_CODE = 3
+_LOG_UNREADABLE_EXIT_CODE = 4
+# Fallback stderr substring for compatibility with PR #42 verifier binaries
+# that exited 1 on pinned-root mismatch.
 _PINNED_ROOT_MISMATCH_MESSAGE = "pinned checkpoint root mismatch"
+_NOT_IN_LOG_MESSAGE = "FAILURE: payload not verified in any log"
+_CHECK_RECORD_ERROR_MESSAGE = "inclusion check error in tlog.CheckRecord"
+_MAX_SUMMARY_ERROR_CAUSES = 3
 
 
 class PinnedRootMismatchError(RuntimeError):
   """Raised when an archived log checkpoint fails its pinned-root check."""
 
 
-def _extract_pin_mismatch_line(stderr: str) -> str:
-  """Returns the stderr line describing a pinned checkpoint root mismatch."""
+def _is_pin_mismatch(returncode: Optional[int], stderr: str) -> bool:
+  """Returns True if a verifier exit signals a pinned checkpoint mismatch."""
+  return returncode == _PINNED_ROOT_MISMATCH_EXIT_CODE or (
+      bool(returncode) and _PINNED_ROOT_MISMATCH_MESSAGE in stderr)
+
+
+def _strip_slog_prefix(line: str) -> str:
+  """Strips leading Go slog timestamp/level prefix before 'FAILURE:' if present."""
+  line = line.strip()
+  idx = line.find("FAILURE:")
+  if idx != -1:
+    return line[idx:]
+  return line
+
+
+def _extract_error_line(stderr: str, needle: str) -> str:
+  """Returns the stderr line containing needle without leading log timestamps."""
   for line in stderr.splitlines():
-    if _PINNED_ROOT_MISMATCH_MESSAGE in line:
-      return line.strip()
+    if needle in line:
+      return _strip_slog_prefix(line)
   return stderr.strip()
+
+
+def _summarize_stderr_error(stderr: str, fallback: str) -> str:
+  """Extracts a concise, timestamp-free one-line error from verifier stderr."""
+  lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+  for line in lines:
+    if "FAILURE:" in line:
+      return _strip_slog_prefix(line)
+  for line in lines:
+    if line.startswith(("panic:", "fatal error:")):
+      return line
+  if lines:
+    return lines[-1]
+  return fallback
+
+
+def _format_unchecked_causes(causes: list) -> str:
+  """Formats distinct unchecked causes, capping at _MAX_SUMMARY_ERROR_CAUSES."""
+  unique = list(dict.fromkeys(c for c in causes if c))
+  if not unique:
+    return "unknown verifier error"
+  if len(unique) <= _MAX_SUMMARY_ERROR_CAUSES:
+    return "; ".join(unique)
+  remaining = len(unique) - _MAX_SUMMARY_ERROR_CAUSES
+  return "{}; and {} more".format(
+      "; ".join(unique[:_MAX_SUMMARY_ERROR_CAUSES]), remaining)
 
 
 class _SplitJob(NamedTuple):
@@ -111,6 +157,13 @@ def prefetch_log_entries(verifier_executable: str,
     if result.returncode == 0:
       logger.info("Successfully pre-fetched and cached log entries.")
       return True
+    elif result.returncode == _PINNED_ROOT_MISMATCH_EXIT_CODE:
+      logger.error(
+          "Pre-fetching log entries failed due to a pinned checkpoint root "
+          "mismatch (exit code %d). Continuing to verification; verification "
+          "will abort if the archived shard is consulted.",
+          result.returncode)
+      return False
     else:
       logger.warning(
           "Pre-fetching log entries exited with code %d. "
@@ -131,30 +184,25 @@ def prefetch_log_entries(verifier_executable: str,
     return False
 
 
-def run_verifier(verifier_executable: str, payload_path: str,
-                 logger: logging.Logger,
-                 cache_dir: Optional[str] = None,
-                 label: Optional[str] = None) -> bool:
-  """Runs verifier tool and returns True if inclusion proof is successful.
+def _run_verifier_result(
+    verifier_executable: str, payload_path: str,
+    logger: logging.Logger,
+    cache_dir: Optional[str] = None,
+    label: Optional[str] = None) -> Tuple[Optional[bool], Optional[str]]:
+  """Runs verifier for one payload and returns (verified, error).
 
-  If interrupted (KeyboardInterrupt, or an exception raised by a signal
-  handler), the verifier is killed and the exception propagates.
-
-  Args:
-    verifier_executable: path to verifier tool.
-    payload_path: path to the payload file to verify.
-    logger: logger instance.
-    cache_dir: optional custom root directory for local cache.
-    label: names the package and split in log lines. Defaults to
-           payload_path.
-
-  Returns:
-    True if the inclusion proof succeeded; False if it failed or the verifier
-    could not be run.
+  verified is:
+    - True: inclusion proof succeeded.
+    - False: verifier explicitly reported the payload is not in any log (error
+      is None), or its cryptographic inclusion proof failed in tlog.CheckRecord
+      (error holds the diagnostic line).
+    - None: the split could not be conclusively checked (log data could not be
+      read or verified, verifier crashed, or verifier could not be run); error
+      describes the cause.
 
   Raises:
-    PinnedRootMismatchError: if the verifier exited non-zero because an
-      archived transparency log checkpoint did not match its pinned root.
+    PinnedRootMismatchError: if the verifier exited because an archived
+      transparency log checkpoint did not match its pinned root.
   """
   what = label or payload_path
   try:
@@ -175,23 +223,68 @@ def run_verifier(verifier_executable: str, payload_path: str,
         raise
     logger.debug("%s: Verifier stdout: %s", what, stdout)
     logger.debug("%s: Verifier stderr: %s", what, stderr)
-    if process.returncode != 0 and _PINNED_ROOT_MISMATCH_MESSAGE in stderr:
-      raise PinnedRootMismatchError(_extract_pin_mismatch_line(stderr))
+    if _is_pin_mismatch(process.returncode, stderr):
+      detail = (
+          _extract_error_line(stderr, _PINNED_ROOT_MISMATCH_MESSAGE)
+          or f"verifier exited with code {process.returncode}")
+      raise PinnedRootMismatchError(detail)
     if ("OK. inclusion check success!" in stdout or
         "OK. inclusion check success!" in stderr):
       logger.debug("%s: Verifier check passed.", what)
-      return True
-    else:
+      return True, None
+    if process.returncode == 1 and _NOT_IN_LOG_MESSAGE in stderr:
       logger.debug("%s: Verifier check failed.", what)
-      return False
+      return False, None
+    if process.returncode == 1 and _CHECK_RECORD_ERROR_MESSAGE in stderr:
+      detail = _extract_error_line(stderr, _CHECK_RECORD_ERROR_MESSAGE)
+      logger.warning("%s: Inclusion proof failed: %s", what, detail)
+      return False, detail
+    reason = _summarize_stderr_error(
+        stderr, f"verifier exited with code {process.returncode}")
+    logger.debug("%s: Verifier could not check split: %s", what, reason)
+    return None, reason
   except PinnedRootMismatchError:
     raise
-  except FileNotFoundError:
+  except FileNotFoundError as e:
     logger.error("%s: `%s` command not found.", what, verifier_executable)
-    return False
+    return None, f"cannot run verifier `{verifier_executable}`: {e}"
   except Exception as e:
     logger.error("%s: Error running verifier: %s", what, e)
-    return False
+    return None, str(e)
+
+
+def run_verifier(verifier_executable: str, payload_path: str,
+                 logger: logging.Logger,
+                 cache_dir: Optional[str] = None,
+                 label: Optional[str] = None) -> bool:
+  """Runs verifier tool and returns True if inclusion proof is successful.
+
+  If interrupted (KeyboardInterrupt, or an exception raised by a signal
+  handler), the verifier is killed and the exception propagates.
+
+  Args:
+    verifier_executable: path to verifier tool.
+    payload_path: path to the payload file to verify.
+    logger: logger instance.
+    cache_dir: optional custom root directory for local cache.
+    label: names the package and split in log lines. Defaults to
+           payload_path.
+
+  Returns:
+    True if the inclusion proof succeeded; False if it failed, could not be
+    checked, or the verifier could not be run.
+
+  Raises:
+    PinnedRootMismatchError: if the verifier exited because an archived
+      transparency log checkpoint did not match its pinned root.
+  """
+  verified, _ = _run_verifier_result(
+      verifier_executable,
+      payload_path,
+      logger,
+      cache_dir=cache_dir,
+      label=label)
+  return verified is True
 
 
 def _kill(process: subprocess.Popen) -> None:
@@ -204,8 +297,10 @@ def _kill(process: subprocess.Popen) -> None:
   process.wait()
 
 
-def _verify_split(job: _SplitJob, verifier_executable: str,
-                  logger: logging.Logger, cache_dir: Optional[str]) -> bool:
+def _verify_split(
+    job: _SplitJob, verifier_executable: str,
+    logger: logging.Logger,
+    cache_dir: Optional[str]) -> Tuple[Optional[bool], Optional[str]]:
   """Verifies one split with a verifier run of its own."""
   temp_payload_path = ""
   try:
@@ -214,12 +309,17 @@ def _verify_split(job: _SplitJob, verifier_executable: str,
       fp.write(job.payload)
       temp_payload_path = fp.name
 
-    return run_verifier(
+    return _run_verifier_result(
         verifier_executable,
         temp_payload_path,
         logger,
         cache_dir=cache_dir,
         label=job.label)
+  except PinnedRootMismatchError:
+    raise
+  except OSError as e:
+    logger.error("%s: Error preparing payload file: %s", job.label, e)
+    return None, str(e)
   finally:
     if temp_payload_path and os.path.exists(temp_payload_path):
       os.remove(temp_payload_path)
@@ -238,26 +338,28 @@ def _write_payloads_file(jobs: list) -> str:
   return path
 
 
-def _verify_splits_batch(jobs: list, verifier_executable: str,
-                         logger: logging.Logger, cache_dir: Optional[str],
-                         report: Callable[[_SplitJob, bool], None]) -> list:
+def _verify_splits_batch(
+    jobs: list, verifier_executable: str,
+    logger: logging.Logger, cache_dir: Optional[str],
+    report: Callable[[_SplitJob, Optional[bool], Optional[str]], None]) -> list:
   """Verifies jobs with a single verifier run in batch mode (--payloads_path).
 
   One run fetches each log's checkpoint and searches its entries once for
-  all splits, instead of once per split. Calls report(job, verified) as each
-  result arrives. If interrupted, the verifier is killed and the exception
+  all splits, instead of once per split. Calls report(job, verified, error) as
+  each result arrives. If interrupted, the verifier is killed and the exception
   propagates.
 
   Returns:
     The jobs that got no result, in their original order: all of them if the
     verifier does not support batch mode or could not be run, and the rest
     if it stopped early or printed malformed results. Empty if the verifier
-    executable is missing or not executable: then every job is reported as
-    not verified, since running it per split would fail the same way.
+    executable is missing or not executable, or exited with
+    _LOG_UNREADABLE_EXIT_CODE: then remaining jobs are reported as unchecked
+    (None), since running per split would fail the same way.
 
   Raises:
-    PinnedRootMismatchError: if the batch verifier exited non-zero because an
-      archived transparency log checkpoint did not match its pinned root.
+    PinnedRootMismatchError: if the batch verifier exited because an archived
+      transparency log checkpoint did not match its pinned root.
   """
   reported = set()
   returncode = None
@@ -282,11 +384,12 @@ def _verify_splits_batch(jobs: list, verifier_executable: str,
                                  stderr=stderr_file, text=True)
     except (FileNotFoundError, PermissionError) as e:
       # E.g. a wrong --verifier_path. Running it once per split would fail
-      # the same way for each, so give every split its result now.
-      logger.error("Cannot run verifier `%s`: %s. Marking %d split(s) as not "
-                   "verified.", verifier_executable, e, len(jobs))
+      # the same way for each, so mark every split as unchecked now.
+      reason = f"cannot run verifier `{verifier_executable}`: {e}"
+      logger.error("Cannot run verifier `%s`: %s. Marking %d split(s) as "
+                   "unchecked.", verifier_executable, e, len(jobs))
       for job in jobs:
-        report(job, False)
+        report(job, None, reason)
       return []
     except OSError as e:
       logger.warning("Could not run verifier in batch mode: %s", e)
@@ -302,21 +405,29 @@ def _verify_splits_batch(jobs: list, verifier_executable: str,
           try:
             result = json.loads(line)
             index, verified = result["index"], result["verified"]
+            unchecked = result.get("unchecked", False)
           except (ValueError, KeyError, TypeError):
             logger.warning("Ignoring malformed verifier result: %r", line)
             continue
           if (type(index) is not int or not 0 <= index < len(jobs) or
-              index in reported or type(verified) is not bool):
+              index in reported or type(verified) is not bool or
+              type(unchecked) is not bool):
             logger.warning("Ignoring unexpected verifier result: %r", line)
             continue
           reported.add(index)
           job = jobs[index]
-          if result.get("error"):
-            logger.warning("%s: Inclusion proof failed: %s", job.label,
-                           result["error"])
-          logger.debug("%s: Verifier check %s.", job.label,
-                       "passed" if verified else "failed")
-          report(job, verified)
+          error = result.get("error") or None
+          if unchecked:
+            reason = error or "could not check inclusion proof"
+            logger.debug("%s: Verifier could not check split: %s", job.label,
+                         reason)
+            report(job, None, reason)
+          else:
+            if error:
+              logger.warning("%s: Inclusion proof failed: %s", job.label, error)
+            logger.debug("%s: Verifier check %s.", job.label,
+                         "passed" if verified else "failed")
+            report(job, verified, error)
         returncode = process.wait()
       except BaseException:
         # E.g. Ctrl-C: do not leave the verifier behind.
@@ -326,9 +437,19 @@ def _verify_splits_batch(jobs: list, verifier_executable: str,
     stderr = stderr_file.read()
 
   logger.debug("Batch verifier stderr: %s", stderr)
-  if returncode and _PINNED_ROOT_MISMATCH_MESSAGE in stderr:
-    raise PinnedRootMismatchError(_extract_pin_mismatch_line(stderr))
+  if _is_pin_mismatch(returncode, stderr):
+    detail = (
+        _extract_error_line(stderr, _PINNED_ROOT_MISMATCH_MESSAGE)
+        or f"verifier exited with code {returncode}")
+    raise PinnedRootMismatchError(detail)
   remaining = [job for i, job in enumerate(jobs) if i not in reported]
+  if returncode == _LOG_UNREADABLE_EXIT_CODE:
+    if remaining:
+      reason = _summarize_stderr_error(
+          stderr, "verifier could not read or verify log data")
+      for job in remaining:
+        report(job, None, reason)
+    return []
   if (returncode == _BATCH_UNSUPPORTED_EXIT_CODE and not reported and
       _BATCH_UNSUPPORTED_MESSAGE in stderr):
     # An older verifier, which rejects the unknown --payloads_path flag.
@@ -352,7 +473,9 @@ def _verify_splits(jobs: list, verifier_executable: str,
   does not support batch mode) are then verified one at a time, with a
   verifier run each.
 
-  Stores each result as job.split["inclusion_proof_verified"].
+  Stores each result as job.split["inclusion_proof_verified"] (True, False, or
+  None when unchecked), and sets job.split["inclusion_proof_error"] when an
+  error or unchecked reason is present.
 
   If interrupted (KeyboardInterrupt, or an exception raised by a SIGTERM
   handler), the running verifier is killed, no more are started, and the
@@ -365,9 +488,12 @@ def _verify_splits(jobs: list, verifier_executable: str,
   total = len(jobs)
   done_count = 0
 
-  def report(job: _SplitJob, verified: bool) -> None:
+  def report(job: _SplitJob, verified: Optional[bool],
+             error: Optional[str] = None) -> None:
     nonlocal done_count
     job.split["inclusion_proof_verified"] = verified
+    if error:
+      job.split["inclusion_proof_error"] = error
     done_count += 1
     if progress is not None:
       progress(done_count, total)
@@ -380,7 +506,9 @@ def _verify_splits(jobs: list, verifier_executable: str,
       remaining = _verify_splits_batch(jobs, verifier_executable, logger,
                                        cache_dir, report)
     for job in remaining:
-      report(job, _verify_split(job, verifier_executable, logger, cache_dir))
+      verified, error = _verify_split(
+          job, verifier_executable, logger, cache_dir)
+      report(job, verified, error)
   except (KeyboardInterrupt, termination.Terminated):
     logger.warning("Inclusion proof check interrupted after %d of %d "
                    "split(s).", done_count, total)
@@ -396,7 +524,8 @@ def perform_inclusion_proof_check(
     timeout: int = DEFAULT_PREFETCH_TIMEOUT,
     prefetch: bool = True,
     preinstalled_only: Optional[bool] = None,
-    progress: Optional[ProgressCallback] = None) -> bool:
+    progress: Optional[ProgressCallback] = None,
+    raise_on_pin_mismatch: bool = False) -> bool:
   """Reads packages.txt or preinstalled_packages.txt and performs inclusion proof check.
 
   By default, pre-fetches and locally caches transparency log entries before
@@ -422,11 +551,16 @@ def perform_inclusion_proof_check(
               Not called if the input file cannot be read. Calls are not
               throttled.
 
+    raise_on_pin_mismatch: if True, re-raises PinnedRootMismatchError after
+                           logging and removing any stale results file, instead
+                           of returning False.
+
   Returns:
-    True if the input file was valid and inclusion proof results were
-    successfully written to disk; False on input errors, I/O errors, or a
-    pinned checkpoint root mismatch (in which case any pre-existing results
-    file at the target output path is removed).
+    True if the input file was valid, all splits were conclusively checked, and
+    inclusion proof results were successfully written to disk; False on input
+    errors, I/O errors, unchecked splits (recorded as null in the output file),
+    or a pinned checkpoint root mismatch (in which case any pre-existing
+    results file at the target output path is removed).
   """
   if not os.path.isfile(packages_file_path):
     logger.error("%s not found at %s", os.path.basename(packages_file_path),
@@ -528,6 +662,8 @@ def perform_inclusion_proof_check(
       except OSError as remove_err:
         logger.warning("Failed to remove stale inclusion proof results file "
                        "at %s: %s", output_path, remove_err)
+    if raise_on_pin_mismatch:
+      raise
     return False
 
   filtered_packages = []
@@ -558,10 +694,24 @@ def perform_inclusion_proof_check(
     with open(output_path, "w") as f_out:
       json.dump(output_json, f_out, indent=2)
     logger.info("Inclusion proof results written to %s", output_path)
-    return True
   except Exception as e:
     logger.error("Failed to write results to %s: %s", output_path, e)
     return False
+
+  unchecked_jobs = [
+      job for job in jobs
+      if job.split.get("inclusion_proof_verified") is None
+  ]
+  if unchecked_jobs:
+    causes = _format_unchecked_causes([
+        job.split.get("inclusion_proof_error", "") for job in unchecked_jobs
+    ])
+    logger.error(
+        "Inclusion proof check incomplete: %d of %d APK split(s) could not be "
+        "checked (%s). Unchecked splits were recorded as null in %s.",
+        len(unchecked_jobs), len(jobs), causes, output_path)
+    return False
+  return True
 
 
 def main():
@@ -569,9 +719,11 @@ def main():
       description="Perform inclusion proof check on packages.txt. By default, "
                   "pre-fetches and caches transparency log entries locally "
                   "before verifying individual package splits. Exits 0 when "
-                  "results are written to disk (even if individual splits fail "
-                  "verification) and exits 1 on input errors, execution "
-                  "errors, or a pinned checkpoint root mismatch.",
+                  "all splits are conclusively checked and results are written "
+                  "to disk (even if individual splits are not in the log) and "
+                  "exits 1 on input errors, execution errors, unchecked splits "
+                  "(log data could not be read or verified, or verifier could "
+                  "not run), or a pinned checkpoint root mismatch.",
       formatter_class=argparse.ArgumentDefaultsHelpFormatter)
   parser.add_argument("--packages_file", required=True,
                       help="Path to packages.txt file.")

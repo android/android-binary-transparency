@@ -36,6 +36,7 @@ SCRIPT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, SCRIPT_DIR)
 
 import automate_observation
+import inclusion_proof_check
 import termination
 # Shared fixture and helpers for driving main() with every collaborator mocked.
 from test_automate_observation import _make_mock_device  # pylint: disable=g-importing-member
@@ -432,6 +433,42 @@ def test_main_events_inclusion_proof_outcomes(
     assert finished["error"] == {
         "reason": "inclusion_proof_check_incomplete",
         "message": "Inclusion proof check could not complete."}
+
+
+def test_main_events_pinned_root_mismatch_reason(
+    serial_main_mocks, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+):
+  m = serial_main_mocks
+  m["AdbWrapper"].devices.return_value = [_make_mock_device("DEV1")]
+  events_path = tmp_path / "events.jsonl"
+  _set_argv(monkeypatch, "--events", str(events_path),
+            "--perform_inclusion_proof_check", "--verifier_path=/v",
+            "--no_prefetch")
+  with mock.patch("automate_observation.os.path.isfile", return_value=True), \
+       mock.patch(
+           "inclusion_proof_check.perform_inclusion_proof_check",
+           side_effect=inclusion_proof_check.PinnedRootMismatchError(
+               "pinned checkpoint root mismatch for google_1p_apk (2026/01)")):
+    with pytest.raises(SystemExit) as exc_info:
+      automate_observation.main()
+
+  assert exc_info.value.code == 1
+  events = _read_events(events_path)
+  assert _steps(events, "DEV1")[-2:] == [
+      ("inclusion_proof_check", "started"),
+      ("inclusion_proof_check", "failed"),
+  ]
+  step_failed = [e for e in events
+                 if e.get("step") == "inclusion_proof_check"
+                 and e.get("state") == "failed"][-1]
+  assert "Archived log checkpoint does not match pinned root" in step_failed["message"]
+  (finished,) = _of_type(events, "device_finished")
+  assert finished["status"] == "partial_check_incomplete"
+  assert finished["results_dir"] == "/tmp/out/DEV1"
+  assert finished["error"]["reason"] == "pinned_root_mismatch"
+  assert "pinned checkpoint root mismatch" in finished["error"]["message"]
+  assert events[-1]["exit_code"] == 1
+  assert events[-1]["ok"] is False
 
 
 def test_main_events_inclusion_proof_progress_inside_step(

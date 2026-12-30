@@ -260,6 +260,7 @@ REASON_LAUNCH_FAILED = "launch_failed"
 REASON_NO_RESULTS = "no_results"
 REASON_EXTRACT_FAILED = "extract_failed"
 REASON_INCLUSION_PROOF_CHECK_INCOMPLETE = "inclusion_proof_check_incomplete"
+REASON_PINNED_ROOT_MISMATCH = "pinned_root_mismatch"
 REASON_STDIN_CLOSED = "stdin_closed"
 # Both run_finished.error and device_finished.error:
 REASON_UNEXPECTED_ERROR = "unexpected_error"
@@ -1564,24 +1565,33 @@ def _observe_device(target_device, args: argparse.Namespace,
       if not state.prefetched:
         s.fail("Pre-fetching failed; falling back to on-demand fetching.")
   with events.step("inclusion_proof_check", serial) as s:
-    if not inclusion_proof_check.perform_inclusion_proof_check(
-        args.verifier_path,
-        packages_txt_path,
-        logger,
-        cache_dir=args.cache_dir,
-        concurrency=args.cache_prefetch_concurrency,
-        timeout=args.cache_prefetch_timeout,
-        prefetch=False,
-        preinstalled_only=args.check_preinstalled_only,
-        progress=events.progress_reporter("inclusion_proof_check", serial)):
+    try:
+      ok = inclusion_proof_check.perform_inclusion_proof_check(
+          args.verifier_path,
+          packages_txt_path,
+          logger,
+          cache_dir=args.cache_dir,
+          concurrency=args.cache_prefetch_concurrency,
+          timeout=args.cache_prefetch_timeout,
+          prefetch=False,
+          preinstalled_only=args.check_preinstalled_only,
+          progress=events.progress_reporter("inclusion_proof_check", serial),
+          raise_on_pin_mismatch=True)
+    except inclusion_proof_check.PinnedRootMismatchError as e:
       progress.check_incomplete = True
-      # False means the check could not complete (bad input, unwritable
-      # output, or a pinned checkpoint root mismatch), not that some splits
-      # are absent from the log; per-split results are in the *_signal.txt
-      # output.
-      progress.error = _error(REASON_INCLUSION_PROOF_CHECK_INCOMPLETE,
-                              s.fail("Inclusion proof check could not "
-                                     "complete."))
+      progress.error = _error(
+          REASON_PINNED_ROOT_MISMATCH,
+          s.fail("Archived log checkpoint does not match pinned root: {}"
+                 .format(e)))
+    else:
+      if not ok:
+        progress.check_incomplete = True
+        # False means the check could not complete (bad input, unwritable
+        # output, or unchecked splits), not that some splits are cleanly absent
+        # from the log; per-split results are in the *_signal.txt output.
+        progress.error = _error(REASON_INCLUSION_PROOF_CHECK_INCOMPLETE,
+                                s.fail("Inclusion proof check could not "
+                                       "complete."))
 
 
 def print_summary(serials, outcomes: dict, missing_serials,
@@ -1624,10 +1634,18 @@ def print_summary(serials, outcomes: dict, missing_serials,
           "processing (exiting 1).",
           device)
     elif status == STATUS_PARTIAL_CHECK_INCOMPLETE:
-      logger.warning(
-          "PARTIAL SUCCESS: Hubble data collection succeeded on connected "
-          "device %s, but inclusion proof verification failed (exiting 1).",
-          device)
+      if (outcome.error and
+          outcome.error.get("reason") == REASON_PINNED_ROOT_MISMATCH):
+        logger.error(
+            "CHECK FAILED: Hubble data collection succeeded on connected "
+            "device %s, but an archived transparency log checkpoint did not "
+            "match its pinned root (exiting 1).",
+            device)
+      else:
+        logger.warning(
+            "PARTIAL SUCCESS: Hubble data collection succeeded on connected "
+            "device %s, but inclusion proof verification failed (exiting 1).",
+            device)
     else:
       logger.info("SUCCESS! Hubble was successfully deployed and executed on "
                   "connected device %s.", device)

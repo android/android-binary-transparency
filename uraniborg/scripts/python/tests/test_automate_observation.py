@@ -2121,6 +2121,45 @@ def test_print_summary_logs_each_outcome_in_order():
   assert "inclusion proof" in manager.mock_calls[6][1][0]
 
 
+def test_print_summary_logs_check_failed_for_pinned_root_mismatch():
+  DeviceResult = automate_observation.DeviceResult
+  outcomes = {
+      "PIN": DeviceResult(
+          "partial_check_incomplete",
+          "/r/PIN",
+          error={"reason": automate_observation.REASON_PINNED_ROOT_MISMATCH,
+                 "message": "pinned checkpoint root mismatch"}),
+  }
+  logger = mock.Mock()
+  summary = automate_observation.print_summary(["PIN"], outcomes, [], logger)
+  assert summary == {
+      "PIN": {"status": "partial_check_incomplete", "results_dir": "/r/PIN"},
+  }
+  logger.warning.assert_not_called()
+  logger.error.assert_called_once()
+  assert logger.error.call_args.args[0].startswith("CHECK FAILED:")
+  assert "pinned root" in logger.error.call_args.args[0]
+
+
+def test_process_device_pinned_root_mismatch_reason(
+    serial_main_mocks, monkeypatch,
+):
+  with mock.patch("automate_observation.os.path.isfile", return_value=True), \
+       mock.patch("inclusion_proof_check.prefetch_log_entries",
+                  return_value=True), \
+       mock.patch(
+           "inclusion_proof_check.perform_inclusion_proof_check",
+           side_effect=inclusion_proof_check.PinnedRootMismatchError(
+               "pinned checkpoint root mismatch for google_1p_apk (2026/01)")) as mock_check:
+    result = _process(monkeypatch, _make_mock_device("DEV1"),
+                      "--perform_inclusion_proof_check", "--verifier_path=/v")
+  assert mock_check.call_args.kwargs["raise_on_pin_mismatch"] is True
+  assert result.status == "partial_check_incomplete"
+  assert result.results_dir == "/tmp/out/DEV1"
+  assert result.error["reason"] == "pinned_root_mismatch"
+  assert "pinned checkpoint root mismatch" in result.error["message"]
+
+
 def test_main_duplicate_serial_failure_is_not_hidden_by_later_success(
     serial_main_mocks, monkeypatch: pytest.MonkeyPatch,
 ):

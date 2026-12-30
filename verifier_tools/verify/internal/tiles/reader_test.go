@@ -172,13 +172,16 @@ func TestParseImageInfosIndex(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			got, err := parseBinaryInfosIndex(tc.imageInfos, "image_info.txt")
+			got, count, err := parseBinaryInfosIndex(tc.imageInfos, "image_info.txt")
 			if err != nil && !tc.wantErr {
 				t.Fatalf("parseBinaryInfosIndex(%s) received unexpected err %q", tc.imageInfos, err)
 			}
 
 			if err == nil && tc.wantErr {
 				t.Fatalf("parseBinaryInfosIndex(%s) did not return err, expected err", tc.imageInfos)
+			}
+			if !tc.wantErr && count != int64(len(tc.want)) {
+				t.Errorf("parseBinaryInfosIndex count = %d, want %d", count, len(tc.want))
 			}
 
 			if diff := cmp.Diff(tc.want, got); diff != "" {
@@ -220,13 +223,16 @@ func TestParsePackageInfosIndex(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			got, err := parseBinaryInfosIndex(tc.packageInfos, "package_info.txt")
+			got, count, err := parseBinaryInfosIndex(tc.packageInfos, "package_info.txt")
 			if err != nil && !tc.wantErr {
 				t.Fatalf("parseBinaryInfosIndex(%s) received unexpected err %q", tc.packageInfos, err)
 			}
 
 			if err == nil && tc.wantErr {
 				t.Fatalf("parseBinaryInfosIndex(%s) did not return err, expected err", tc.packageInfos)
+			}
+			if !tc.wantErr && count != int64(len(tc.want)) {
+				t.Errorf("parseBinaryInfosIndex count = %d, want %d", count, len(tc.want))
 			}
 
 			if diff := cmp.Diff(tc.want, got); diff != "" {
@@ -791,15 +797,23 @@ func TestLogDirFromURL(t *testing.T) {
 	}
 }
 
+func makeTestEntryBundle(prefix string, n int) []byte {
+	entries := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		entries[i] = []byte(fmt.Sprintf("%s_%d\n", prefix, i))
+	}
+	return createTestEntryBundle(entries)
+}
+
 func TestTesseraCacheShardingAndTargetedEviction(t *testing.T) {
 	customDir := t.TempDir()
 	SetCacheDir(customDir)
 	defer SetCacheDir("")
 
-	tile0Data := createTestEntryBundle([][]byte{[]byte("tile0_item\n")})
-	tile1PartialData := createTestEntryBundle([][]byte{[]byte("tile1_partial\n")})
-	tile1FullData := createTestEntryBundle([][]byte{[]byte("tile1_full\n")})
-	deepTileData := createTestEntryBundle([][]byte{[]byte("deep_tile_entry\n")})
+	tile0Data := makeTestEntryBundle("tile0_item", 256)
+	tile1PartialData := makeTestEntryBundle("tile1_partial", 10)
+	tile1FullData := makeTestEntryBundle("tile1_full", 256)
+	deepTileData := makeTestEntryBundle("deep_tile_entry", 256)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -878,6 +892,277 @@ func TestTesseraCacheShardingAndTargetedEviction(t *testing.T) {
 	}
 }
 
+func TestTesseraShortOrEmptyEntryTileErrorsAndRecovers(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		badBytes []byte
+	}{
+		{
+			name:     "empty HTTP 200 tile",
+			badBytes: nil,
+		},
+		{
+			name:     "short tile truncated on entry boundary",
+			badBytes: makeTestEntryBundle("short", 2),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			customDir := t.TempDir()
+			SetCacheDir(customDir)
+			defer SetCacheDir("")
+
+			goodEntries := [][]byte{
+				[]byte("p0\n"), []byte("p1\n"), []byte("p2\n"), []byte("p3\n"), []byte("p4\n"),
+			}
+			goodTile := createTestEntryBundle(goodEntries)
+
+			var serveGood atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/tile/entries/000.p/5" {
+					if serveGood.Load() {
+						w.Write(goodTile)
+					} else {
+						w.Write(tc.badBytes)
+					}
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer server.Close()
+
+			// Run 1: bad tile must return an error and must NOT be cached.
+			if _, err := TesseraFindPayloadIndices(server.URL, 5, [][]byte{[]byte("p3\n")}); err == nil {
+				t.Fatalf("TesseraFindPayloadIndices(%s) = nil error, want error", tc.name)
+			}
+			cachePath := filepath.Join(customDir, LogDirFromURL(server.URL), filepath.FromSlash(EntryTilePath(0, 5)))
+			if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+				t.Errorf("bad tile was written to cache at %s (stat err: %v)", cachePath, err)
+			}
+
+			// Run 2: server now serves a valid tile; recovery succeeds without clearing the cache.
+			serveGood.Store(true)
+			found, err := TesseraFindPayloadIndices(server.URL, 5, [][]byte{[]byte("p3\n")})
+			if err != nil {
+				t.Fatalf("TesseraFindPayloadIndices recovery run failed: %v", err)
+			}
+			if idx, ok := found["p3"]; !ok || idx != 3 {
+				t.Errorf("recovery found = %v, want p3->3", found)
+			}
+		})
+	}
+
+	t.Run("corrupt pre-existing cached tile is evicted and re-downloaded", func(t *testing.T) {
+		customDir := t.TempDir()
+		SetCacheDir(customDir)
+		defer SetCacheDir("")
+
+		goodEntries := [][]byte{[]byte("a\n"), []byte("b\n"), []byte("c\n")}
+		goodTile := createTestEntryBundle(goodEntries)
+		var requests atomic.Int64
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/tile/entries/000.p/3" {
+				requests.Add(1)
+				w.Write(goodTile)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer server.Close()
+
+		// Seed the cache with a short 1-entry tile where 3 entries are expected.
+		cachePath := filepath.Join(customDir, LogDirFromURL(server.URL), filepath.FromSlash(EntryTilePath(0, 3)))
+		if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cachePath, makeTestEntryBundle("stale", 1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		found, err := TesseraFindPayloadIndices(server.URL, 3, [][]byte{[]byte("b\n")})
+		if err != nil {
+			t.Fatalf("TesseraFindPayloadIndices after bad cache failed: %v", err)
+		}
+		if idx, ok := found["b"]; !ok || idx != 1 {
+			t.Errorf("found = %v, want b->1", found)
+		}
+		if requests.Load() != 1 {
+			t.Errorf("requests = %d, want 1", requests.Load())
+		}
+	})
+
+	t.Run("FetchAllTesseraEntries repairs corrupt pre-existing cached tile", func(t *testing.T) {
+		customDir := t.TempDir()
+		SetCacheDir(customDir)
+		defer SetCacheDir("")
+
+		goodTile := createTestEntryBundle([][]byte{[]byte("x\n"), []byte("y\n"), []byte("z\n")})
+		var requests atomic.Int64
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/tile/entries/000.p/3" {
+				requests.Add(1)
+				w.Write(goodTile)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer server.Close()
+
+		// Seed the cache with a short 1-entry tile where 3 entries are expected.
+		cachePath := filepath.Join(customDir, LogDirFromURL(server.URL), filepath.FromSlash(EntryTilePath(0, 3)))
+		if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cachePath, makeTestEntryBundle("bad", 1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := FetchAllTesseraEntries(context.Background(), server.URL, 3, 2); err != nil {
+			t.Fatalf("FetchAllTesseraEntries failed: %v", err)
+		}
+		if requests.Load() != 1 {
+			t.Errorf("FetchAllTesseraEntries requests = %d, want 1 (must re-download invalid cached tile)", requests.Load())
+		}
+		// Now the cached tile must be valid with 3 entries.
+		b, err := os.ReadFile(cachePath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", cachePath, err)
+		}
+		if entries, err := validateEntryBundle(b, 3); err != nil || len(entries) != 3 {
+			t.Errorf("repaired cached tile invalid: len=%d err=%v", len(entries), err)
+		}
+	})
+}
+
+func TestLegacyInfoFileValidationAndRecovery(t *testing.T) {
+	goodContent := "0\nh0\nd\np0\n1\n\n1\nh1\nd\np1\n1\n\n2\nh2\nd\np2\n1\n"
+	truncatedContent := "0\nh0\nd\np0\n1\n\n1\nh1\nd\np1\n1\n"
+
+	for _, tc := range []struct {
+		name    string
+		badBody string
+	}{
+		{name: "HTML captive portal page", badBody: "<html><body>Sign in</body></html>"},
+		{name: "empty body", badBody: ""},
+		{name: "truncated between records", badBody: truncatedContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			customDir := t.TempDir()
+			SetCacheDir(customDir)
+			defer SetCacheDir("")
+
+			var serveGood atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/package_info.txt" {
+					if serveGood.Load() {
+						w.Write([]byte(goodContent))
+					} else {
+						w.Write([]byte(tc.badBody))
+					}
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer server.Close()
+
+			// Run 1: bad or truncated info file must fail FetchAllLegacyEntries
+			// and must NOT remain in cache.
+			if err := FetchAllLegacyEntries(context.Background(), server.URL, []string{"package_info.txt"}, 3); err == nil {
+				t.Fatalf("FetchAllLegacyEntries(%s) = nil, want error", tc.name)
+			}
+			cachePath := filepath.Join(customDir, LogDirFromURL(server.URL), "package_info.txt_3")
+			if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+				t.Errorf("bad info file remained cached at %s (stat err: %v)", cachePath, err)
+			}
+
+			// Run 2: server recovers; FetchAllLegacyEntries and BinaryInfosIndex
+			// succeed without manually clearing the cache.
+			serveGood.Store(true)
+			if err := FetchAllLegacyEntries(context.Background(), server.URL, []string{"package_info.txt"}, 3); err != nil {
+				t.Fatalf("recovery FetchAllLegacyEntries failed: %v", err)
+			}
+			m, count, err := BinaryInfosIndexWithCount(server.URL, "package_info.txt", 3)
+			if err != nil {
+				t.Fatalf("BinaryInfosIndexWithCount failed: %v", err)
+			}
+			if count != 3 || len(m) != 3 {
+				t.Errorf("got count=%d len=%d, want 3, 3", count, len(m))
+			}
+		})
+	}
+
+	t.Run("corrupt pre-existing cached info file is evicted and re-downloaded", func(t *testing.T) {
+		customDir := t.TempDir()
+		SetCacheDir(customDir)
+		defer SetCacheDir("")
+
+		var requests atomic.Int64
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/package_info.txt" {
+				requests.Add(1)
+				w.Write([]byte(goodContent))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer server.Close()
+
+		cachePath := filepath.Join(customDir, LogDirFromURL(server.URL), "package_info.txt_3")
+		if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cachePath, []byte("<html>bad cache</html>"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		m, count, err := BinaryInfosIndexWithCount(server.URL, "package_info.txt", 3)
+		if err != nil {
+			t.Fatalf("BinaryInfosIndexWithCount after corrupt cache failed: %v", err)
+		}
+		if count != 3 || len(m) != 3 || requests.Load() != 1 {
+			t.Errorf("got count=%d len=%d requests=%d, want 3, 3, 1", count, len(m), requests.Load())
+		}
+	})
+
+	t.Run("active log info file with more records than checkpoint treeSize succeeds", func(t *testing.T) {
+		customDir := t.TempDir()
+		SetCacheDir(customDir)
+		defer SetCacheDir("")
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/image_info.txt" {
+				w.Write([]byte(goodContent)) // 3 records
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer server.Close()
+
+		if err := FetchAllLegacyEntries(context.Background(), server.URL, []string{"image_info.txt"}, 2); err != nil {
+			t.Fatalf("FetchAllLegacyEntries with newer active info file failed: %v", err)
+		}
+	})
+
+	t.Run("countBinaryInfos matches parseBinaryInfosIndex including duplicates", func(t *testing.T) {
+		dup := "0\nh0\nd\np0\n1\n\n1\nh0\nd\np0\n1\n"
+		m, parseCount, err := parseBinaryInfosIndex(dup, "package_info.txt")
+		if err != nil {
+			t.Fatalf("parseBinaryInfosIndex: %v", err)
+		}
+		gotCount, err := countBinaryInfos([]byte(dup), "package_info.txt")
+		if err != nil {
+			t.Fatalf("countBinaryInfos: %v", err)
+		}
+		if len(m) != 1 || parseCount != 2 || gotCount != 2 {
+			t.Errorf("len(m)=%d parseCount=%d gotCount=%d, want 1, 2, 2", len(m), parseCount, gotCount)
+		}
+		for _, bad := range []string{"", "no-newline", "not-an-int\npayload\n", "0\nok\n\nbad\npayload\n"} {
+			if _, err := countBinaryInfos([]byte(bad), "package_info.txt"); err == nil {
+				t.Errorf("countBinaryInfos(%q) = nil error, want error", bad)
+			}
+		}
+	})
+}
+
 func TestLegacyCacheEviction(t *testing.T) {
 	customDir := t.TempDir()
 	SetCacheDir(customDir)
@@ -945,8 +1230,8 @@ func TestLegacyCacheEviction(t *testing.T) {
 	}
 
 	// Trigger download and cleanup for package_info.txt at treeSize = 3
-	if _, err := readCachedInfoFileContext(context.Background(), server.URL, "package_info.txt", 3); err != nil {
-		t.Fatalf("readCachedInfoFileContext failed: %v", err)
+	if _, _, err := loadCachedInfoFileContext(context.Background(), server.URL, "package_info.txt", 3); err != nil {
+		t.Fatalf("loadCachedInfoFileContext failed: %v", err)
 	}
 
 	if _, err := os.Stat(expiredCache); !os.IsNotExist(err) {
