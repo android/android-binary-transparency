@@ -296,8 +296,13 @@ The results are written to `packages_with_inclusion_proof_signal.txt` (or
 directory. Note that `inclusion_proof_check.py` (when invoked
 standalone or in CI) exits with code `0` whenever the check runs and writes the
 output JSON—even if individual APK splits fail their inclusion proof
-(`"inclusion_proof_verified": false`)—and exits with code `1` only when
-execution itself fails (e.g. missing/corrupt `packages.txt` or I/O errors).
+(`"inclusion_proof_verified": false`)—and exits with code `1` on input errors,
+execution or I/O errors (e.g. missing/corrupt `packages.txt`), or a pinned
+checkpoint root mismatch on an archived shard.
+
+Be sure to rebuild the `verifier` binary (`go build -o verifier ./cmd/verifier`
+in `verifier_tools/verify/`) so `--verifier_path` points to a build that
+enforces the pinned checkpoints for archived shards.
 
 ### Pre-fetching and Local Caching (Enabled by Default)
 When `--perform_inclusion_proof_check` is specified, `automate_observation.py`
@@ -337,6 +342,18 @@ run gives no result for (e.g. if it crashes), each split is verified by a
 `verifier` run of its own instead, one at a time. That is much slower, so a
 warning suggests rebuilding the `verifier`. The results file is the same
 either way, including the order of packages and splits.
+
+For archived ECDSA P-256 shards (such as `google_1p_apk (2026/01)`):
+* If the archived shard's live checkpoint cannot be read during verification,
+  `verifier` warns and falls back to its pinned root. This fallback covers only
+  an archived log's checkpoint, not its info files or any active log.
+* If the archived shard's fetched checkpoint is validly signed but disagrees
+  with its pinned root, verification aborts immediately with exit code `1`
+  without falling back to per-split runs or writing `*_signal.txt` (and removes
+  any stale `*_signal.txt` from an earlier standalone run). Because most real
+  devices include packages absent from `2026/02` that fall through to `2026/01`,
+  a `2026/01` pin mismatch blocks the inclusion proof check for nearly every
+  device and discards `2026/02` results.
 
 Log lines about individual splits (shown with `-D`) start with the package and
 split they are about, e.g. `com.android.chrome [config.en]: ...`.

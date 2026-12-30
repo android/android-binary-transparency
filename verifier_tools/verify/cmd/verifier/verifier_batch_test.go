@@ -7,7 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,6 +36,13 @@ type fakeLog struct {
 	corruptHashTiles bool
 	// failFirstEntryTile makes the oldest Tessera entry tile return HTTP 500.
 	failFirstEntryTile bool
+	// failCheckpoint makes /checkpoint return HTTP 404.
+	failCheckpoint bool
+	// corruptCheckpointSig signs /checkpoint with a different key.
+	corruptCheckpointSig bool
+	// onCheckpointRequest runs inside the /checkpoint handler before waiting
+	// for the client to disconnect without replying.
+	onCheckpointRequest func()
 
 	server              *httptest.Server
 	verifier            note.Verifier
@@ -41,7 +50,9 @@ type fakeLog struct {
 	infoFileRequests    atomic.Int64
 	entryTileRequests   atomic.Int64
 	hashes              []tlog.Hash
+	rootHashBase64      string
 	signedCheckpointTxt []byte
+	badSignedCheckpoint []byte
 }
 
 func (l *fakeLog) readHashes(indices []int64) ([]tlog.Hash, error) {
@@ -81,9 +92,21 @@ func (l *fakeLog) start() *fakeLog {
 	if l.verifier, err = note.NewVerifier(vkey); err != nil {
 		l.t.Fatalf("NewVerifier: %v", err)
 	}
-	text := fmt.Sprintf("%s%d\n%s\n", l.origin, len(l.entries), base64.StdEncoding.EncodeToString(root[:]))
+	l.rootHashBase64 = base64.StdEncoding.EncodeToString(root[:])
+	text := fmt.Sprintf("%s%d\n%s\n", l.origin, len(l.entries), l.rootHashBase64)
 	if l.signedCheckpointTxt, err = note.Sign(&note.Note{Text: text}, signer); err != nil {
 		l.t.Fatalf("Sign: %v", err)
+	}
+	otherSkey, _, err := note.GenerateKey(rand.Reader, name)
+	if err != nil {
+		l.t.Fatalf("GenerateKey (other): %v", err)
+	}
+	otherSigner, err := note.NewSigner(otherSkey)
+	if err != nil {
+		l.t.Fatalf("NewSigner (other): %v", err)
+	}
+	if l.badSignedCheckpoint, err = note.Sign(&note.Note{Text: text}, otherSigner); err != nil {
+		l.t.Fatalf("Sign (other): %v", err)
 	}
 
 	l.server = httptest.NewServer(http.HandlerFunc(l.serve))
@@ -91,11 +114,31 @@ func (l *fakeLog) start() *fakeLog {
 	return l
 }
 
+func (l *fakeLog) pinnedRoot() *pinnedRoot {
+	return &pinnedRoot{
+		size:       uint64(len(l.entries)),
+		hashBase64: l.rootHashBase64,
+	}
+}
+
 func (l *fakeLog) serve(w http.ResponseWriter, r *http.Request) {
 	p := strings.TrimPrefix(r.URL.Path, "/")
 	switch {
 	case p == "checkpoint":
 		l.checkpointRequests.Add(1)
+		if l.onCheckpointRequest != nil {
+			l.onCheckpointRequest()
+			<-r.Context().Done() // Never reply: the client must see the cancellation.
+			return
+		}
+		if l.failCheckpoint {
+			http.NotFound(w, r)
+			return
+		}
+		if l.corruptCheckpointSig {
+			w.Write(l.badSignedCheckpoint)
+			return
+		}
 		w.Write(l.signedCheckpointTxt)
 	case p == PackageInfoFilename && !l.tessera:
 		l.infoFileRequests.Add(1)
@@ -427,5 +470,337 @@ func TestRunBatch(t *testing.T) {
 		if code := runBatch(context.Background(), targets, p, &out); code != 1 || out.Len() != 0 {
 			t.Errorf("runBatch(%s) = %d with output %q, want 1 and no output", filepath.Base(p), code, out.String())
 		}
+	}
+}
+
+func wrongPinnedHash(t *testing.T, validBase64 string) string {
+	t.Helper()
+	b, err := base64.StdEncoding.DecodeString(validBase64)
+	if err != nil {
+		t.Fatalf("DecodeString: %v", err)
+	}
+	b[0] ^= 0xff
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func TestRunFetchEntriesPinnedRoot(t *testing.T) {
+	t.Run("matching pin succeeds", func(t *testing.T) {
+		tessera, legacy := testLogs(t, false)
+		legacyTarget := legacy.target("legacy")
+		legacyTarget.pinnedRoot = legacy.pinnedRoot()
+		targets := []logTarget{tessera.target("tessera"), legacyTarget}
+
+		if err := runFetchEntries(context.Background(), targets, 2); err != nil {
+			t.Fatalf("runFetchEntries: %v", err)
+		}
+		if n := legacy.infoFileRequests.Load(); n != 1 {
+			t.Errorf("legacy info file fetched %d times, want 1", n)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		mutatePin func(p *pinnedRoot)
+	}{
+		{
+			name:      "wrong size",
+			mutatePin: func(p *pinnedRoot) { p.size++ },
+		},
+		{
+			name:      "wrong hash",
+			mutatePin: func(p *pinnedRoot) { p.hashBase64 = wrongPinnedHash(t, p.hashBase64) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tessera, legacy := testLogs(t, false)
+			pin := legacy.pinnedRoot()
+			tc.mutatePin(pin)
+			legacyTarget := legacy.target("legacy")
+			legacyTarget.pinnedRoot = pin
+			targets := []logTarget{tessera.target("tessera"), legacyTarget}
+
+			err := runFetchEntries(context.Background(), targets, 2)
+			if !errors.Is(err, errPinnedRootMismatch) {
+				t.Fatalf("runFetchEntries(%s) = %v, want error wrapping %v", tc.name, err, errPinnedRootMismatch)
+			}
+			if n := legacy.infoFileRequests.Load(); n != 0 {
+				t.Errorf("legacy info file fetched %d times on pin mismatch, want 0", n)
+			}
+		})
+	}
+}
+
+func TestVerifyPayloadsPinnedRootMatch(t *testing.T) {
+	tessera, legacy := testLogs(t, false)
+	legacyTarget := legacy.target("legacy")
+	legacyTarget.pinnedRoot = legacy.pinnedRoot()
+	targets := []logTarget{tessera.target("tessera"), legacyTarget}
+
+	got, err := collect(t, context.Background(), targets, [][]byte{
+		normalizePayload(testPayload("new")),
+		normalizePayload(testPayload("old")),
+		normalizePayload(testPayload("missing")),
+	})
+	if err != nil {
+		t.Fatalf("verifyPayloads: %v", err)
+	}
+	want := map[int]payloadResult{
+		0: {Index: 0, Verified: true, Log: "tessera"},
+		1: {Index: 1, Verified: true, Log: "legacy"},
+		2: {Index: 2},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("verifyPayloads mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestVerifyPayloadsPinnedRootMismatchAborts(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mutatePin func(p *pinnedRoot)
+	}{
+		{
+			name:      "batch wrong size",
+			mutatePin: func(p *pinnedRoot) { p.size++ },
+		},
+		{
+			name:      "batch wrong hash",
+			mutatePin: func(p *pinnedRoot) { p.hashBase64 = wrongPinnedHash(t, p.hashBase64) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tessera, legacy := testLogs(t, false)
+			pin := legacy.pinnedRoot()
+			tc.mutatePin(pin)
+			legacyTarget := legacy.target("legacy")
+			legacyTarget.pinnedRoot = pin
+			targets := []logTarget{tessera.target("tessera"), legacyTarget}
+
+			got, err := collect(t, context.Background(), targets, [][]byte{
+				normalizePayload(testPayload("new")),
+				normalizePayload(testPayload("old")),
+				normalizePayload(testPayload("missing")),
+			})
+			if !errors.Is(err, errPinnedRootMismatch) {
+				t.Fatalf("verifyPayloads = %v, want error wrapping %v", err, errPinnedRootMismatch)
+			}
+			// Payload 0 was verified in Tessera before legacy was consulted;
+			// remaining payloads must not be emitted as not found.
+			want := map[int]payloadResult{
+				0: {Index: 0, Verified: true, Log: "tessera"},
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("emitted results mismatch (-want +got):\n%s", diff)
+			}
+			if n := legacy.infoFileRequests.Load(); n != 0 {
+				t.Errorf("legacy info file fetched %d times, want 0", n)
+			}
+		})
+	}
+
+	t.Run("single payload falling through to mismatched legacy", func(t *testing.T) {
+		tessera, legacy := testLogs(t, false)
+		pin := legacy.pinnedRoot()
+		pin.size++
+		legacyTarget := legacy.target("legacy")
+		legacyTarget.pinnedRoot = pin
+		targets := []logTarget{tessera.target("tessera"), legacyTarget}
+
+		got, err := collect(t, context.Background(), targets, [][]byte{
+			normalizePayload(testPayload("old")),
+		})
+		if !errors.Is(err, errPinnedRootMismatch) {
+			t.Fatalf("verifyPayloads = %v, want error wrapping %v", err, errPinnedRootMismatch)
+		}
+		if len(got) != 0 {
+			t.Errorf("emitted %v, want nothing", got)
+		}
+		if n := legacy.infoFileRequests.Load(); n != 0 {
+			t.Errorf("legacy info file fetched %d times, want 0", n)
+		}
+	})
+
+	t.Run("mismatched pin on first target does not consult second target", func(t *testing.T) {
+		first, second := testLogs(t, false)
+		pin := first.pinnedRoot()
+		pin.hashBase64 = wrongPinnedHash(t, pin.hashBase64)
+		firstTarget := first.target("first")
+		firstTarget.pinnedRoot = pin
+		targets := []logTarget{firstTarget, second.target("second")}
+
+		got, err := collect(t, context.Background(), targets, [][]byte{
+			normalizePayload(testPayload("old")),
+		})
+		if !errors.Is(err, errPinnedRootMismatch) {
+			t.Fatalf("verifyPayloads = %v, want error wrapping %v", err, errPinnedRootMismatch)
+		}
+		if len(got) != 0 {
+			t.Errorf("emitted %v, want nothing", got)
+		}
+		if n := second.checkpointRequests.Load(); n != 0 {
+			t.Errorf("second checkpoint fetched %d times, want 0", n)
+		}
+	})
+}
+
+func TestVerifyPayloadsSkipsPinnedFallbackWhenAllVerified(t *testing.T) {
+	tessera, legacy := testLogs(t, false)
+	pin := legacy.pinnedRoot()
+	pin.size++
+	legacyTarget := legacy.target("legacy")
+	legacyTarget.pinnedRoot = pin
+	targets := []logTarget{tessera.target("tessera"), legacyTarget}
+
+	got, err := collect(t, context.Background(), targets, [][]byte{
+		normalizePayload(testPayload("new")),
+	})
+	if err != nil {
+		t.Fatalf("verifyPayloads: %v", err)
+	}
+	want := map[int]payloadResult{
+		0: {Index: 0, Verified: true, Log: "tessera"},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("verifyPayloads mismatch (-want +got):\n%s", diff)
+	}
+	if n := legacy.checkpointRequests.Load(); n != 0 {
+		t.Errorf("legacy checkpoint fetched %d times, want 0", n)
+	}
+}
+
+func TestVerifyPayloadsUnreadableCheckpointFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(l *fakeLog)
+	}{
+		{
+			name:      "pinned target with HTTP 404 checkpoint",
+			configure: func(l *fakeLog) { l.failCheckpoint = true },
+		},
+		{
+			name:      "pinned target with wrongly signed checkpoint",
+			configure: func(l *fakeLog) { l.corruptCheckpointSig = true },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tessera, legacy := testLogs(t, false)
+			tc.configure(legacy)
+			legacyTarget := legacy.target("legacy")
+			legacyTarget.pinnedRoot = legacy.pinnedRoot()
+			targets := []logTarget{tessera.target("tessera"), legacyTarget}
+
+			got, err := collect(t, context.Background(), targets, [][]byte{
+				normalizePayload(testPayload("old")),
+				normalizePayload(testPayload("missing")),
+			})
+			if err != nil {
+				t.Fatalf("verifyPayloads: %v", err)
+			}
+			want := map[int]payloadResult{
+				0: {Index: 0, Verified: true, Log: "legacy"},
+				1: {Index: 1},
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("verifyPayloads mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("unpinned target with HTTP 404 checkpoint is skipped", func(t *testing.T) {
+		tessera, legacy := testLogs(t, false)
+		tessera.failCheckpoint = true
+		targets := []logTarget{tessera.target("tessera"), legacy.target("legacy")}
+
+		got, err := collect(t, context.Background(), targets, [][]byte{
+			normalizePayload(testPayload("new")),
+			normalizePayload(testPayload("old")),
+		})
+		if err != nil {
+			t.Fatalf("verifyPayloads: %v", err)
+		}
+		want := map[int]payloadResult{
+			0: {Index: 0},
+			1: {Index: 1, Verified: true, Log: "legacy"},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("verifyPayloads mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("cancelled in flight during pinned checkpoint fetch does not fall back", func(t *testing.T) {
+		_, legacy := testLogs(t, false)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		legacy.onCheckpointRequest = cancel
+
+		legacyTarget := legacy.target("legacy")
+		legacyTarget.pinnedRoot = legacy.pinnedRoot()
+
+		got, err := collect(t, ctx, []logTarget{legacyTarget}, [][]byte{
+			normalizePayload(testPayload("old")),
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("verifyPayloads = %v, want %v", err, context.Canceled)
+		}
+		if len(got) != 0 {
+			t.Errorf("emitted %v, want nothing", got)
+		}
+		if n := legacy.infoFileRequests.Load(); n != 0 {
+			t.Errorf("legacy info file fetched %d times, want 0", n)
+		}
+	})
+}
+
+func TestRunBatchPinnedRootMismatch(t *testing.T) {
+	tessera, legacy := testLogs(t, false)
+	pin := legacy.pinnedRoot()
+	pin.hashBase64 = wrongPinnedHash(t, pin.hashBase64)
+	legacyTarget := legacy.target("legacy")
+	legacyTarget.pinnedRoot = pin
+	targets := []logTarget{tessera.target("tessera"), legacyTarget}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "payloads.jsonl")
+	var in bytes.Buffer
+	enc := json.NewEncoder(&in)
+	for _, name := range []string{"missing", "old", "new"} {
+		enc.Encode(map[string]string{"payload": string(testPayload(name))})
+	}
+	if err := os.WriteFile(path, in.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	var out bytes.Buffer
+	if code := runBatch(context.Background(), targets, path, &out); code != 1 {
+		t.Fatalf("runBatch exit code = %d, want 1", code)
+	}
+
+	// Only payload 2 ("new"), verified in Tessera before the mismatched shard,
+	// should be emitted; payloads 0 and 1 must not be emitted as not found.
+	got := make(map[int]payloadResult)
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var r payloadResult
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("output line %q: %v", line, err)
+		}
+		got[r.Index] = r
+	}
+	want := map[int]payloadResult{
+		2: {Index: 2, Verified: true, Log: "tessera"},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("runBatch emitted results mismatch (-want +got):\n%s", diff)
+	}
+
+	// Protect the exact stderr substring Uraniborg matches on pin mismatch.
+	if !strings.Contains(logBuf.String(), "pinned checkpoint root mismatch") {
+		t.Errorf("runBatch log output %q does not contain %q", logBuf.String(), "pinned checkpoint root mismatch")
 	}
 }

@@ -1575,9 +1575,10 @@ def _observe_device(target_device, args: argparse.Namespace,
         preinstalled_only=args.check_preinstalled_only,
         progress=events.progress_reporter("inclusion_proof_check", serial)):
       progress.check_incomplete = True
-      # False means the check could not complete (bad input or unwritable
-      # output), not that some splits are absent from the log; per-split
-      # results are in the *_signal.txt output.
+      # False means the check could not complete (bad input, unwritable
+      # output, or a pinned checkpoint root mismatch), not that some splits
+      # are absent from the log; per-split results are in the *_signal.txt
+      # output.
       progress.error = _error(REASON_INCLUSION_PROOF_CHECK_INCOMPLETE,
                               s.fail("Inclusion proof check could not "
                                      "complete."))
