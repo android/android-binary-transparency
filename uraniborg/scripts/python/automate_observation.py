@@ -20,6 +20,8 @@ This is a script that automates the installation and launching of Hubble. It
 also detects execution state and result and automates the 'downloading' of
 Hubble data back to host.
 """
+from __future__ import annotations
+
 import argparse
 import contextlib
 import dataclasses
@@ -565,8 +567,8 @@ def supported_platform(logger: logging.Logger) -> bool:
     logger.error("Sorry, your OS is currently unsupported for this script.")
     return False
 
-  if not (sys.version_info.major == 3 and sys.version_info.minor >= 5):
-    logger.error("This script requires Python 3.5 or higher!")
+  if not (sys.version_info.major == 3 and sys.version_info.minor >= 9):
+    logger.error("This script requires Python 3.9 or higher!")
     logger.error("You are using Python {}.{}.".format(sys.version_info.major,
                                                       sys.version_info.minor))
     return False

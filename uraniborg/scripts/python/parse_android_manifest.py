@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/python3
 # Copyright 2019 Uraniborg authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,13 +19,11 @@
 This script parses AndroidManifest.xml to extract permissions based on desired
 protectionFlag for purpose of further analysis.
 """
-from __future__ import print_function
-
 import argparse
 import logging
 import sys
 
-import xml.etree.cElementTree as ElementTree
+import xml.etree.ElementTree as ElementTree
 
 
 NAMESPACE = {

@@ -3,7 +3,7 @@
 ## Prerequisites
 Please follow the same prerequisites on [deploying hubble](deploying_hubble.md).
 
-Additionally, you need to make sure that you have `Python 3.5` or above installed
+Additionally, you need to make sure that you have `Python 3.9` or above installed
 on your system.
 
 ## Using the script

@@ -516,19 +516,25 @@ class PixelFactoryImageVerifier(object):
     Returns:
       Hex string with the VBmeta Digest value or None if it failed.
     """
-    os.chdir(image_dir)
-    args = [sys.executable,
-            self.avbtool_path,
-            'calculate_vbmeta_digest',
-            '--image', 'vbmeta.img']
-    result, output = self._run_command(args,
-                                       'Successfully calculated VBMeta Digest.',
-                                       'Failed to calculate VBmeta Digest.')
-    os.chdir(self.working_dir)
-    if result:
-      return output
-    else:
-      return None
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      digest_path = os.path.join(tmp_dir, 'vbmeta_digest.txt')
+      os.chdir(image_dir)
+      try:
+        args = [sys.executable,
+                self.avbtool_path,
+                'calculate_vbmeta_digest',
+                '--image', 'vbmeta.img',
+                '--output', digest_path]
+        result, _ = self._run_command(
+            args,
+            'Successfully calculated VBMeta Digest.',
+            'Failed to calculate VBmeta Digest.')
+      finally:
+        os.chdir(self.working_dir)
+      if not result:
+        return None
+      with open(digest_path, 'r', encoding='utf-8') as f_in:
+        return f_in.read()
 
   def _run_command(self, args, success_msg, fail_msg):
     """Runs command line tools."""
