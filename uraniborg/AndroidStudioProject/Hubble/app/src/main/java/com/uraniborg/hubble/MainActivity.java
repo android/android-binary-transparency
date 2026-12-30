@@ -46,10 +46,17 @@ import java.util.Locale;
 public class MainActivity extends AppCompatActivity {
   final String TAG = "HUBBLE";
 
-  // semantically tie the notion of app version to versionName, which we will update for every
-  // major and minor release. Unfortunately, for now, we have to independently and separately
-  // update these values everytime we do any revisions because BuildConfig is phased out.
-  private final String VERSION = "2.2.0";
+  // Hubble APK version, kept in sync with `versionName` in app/build.gradle (verified by
+  // test_hubble_parser.py) because BuildConfig generation is disabled. Emitted as `"version"` in
+  // result headers for provenance; independent of `uraniborg/VERSION` and `SCHEMA_VERSION`.
+  // Keep at 2.x while SCHEMA_VERSION is 2.x unless ready to break older parsers that only read
+  // `"version"`.
+  static final String VERSION = "2.3.0";
+
+  // Format/contract version of the 8 Hubble result files, emitted as `"schemaVersion"`.
+  // Bump MAJOR for breaking changes and MINOR for backwards-compatible additions; do NOT bump
+  // for Hubble-only APK changes or Python-script changes.
+  static final String SCHEMA_VERSION = "2.3.0";
 
   // We're changing to TreeMap so that package names are sorted. This would ease output comparison.
   private TreeMap<String, PackageMetadata> mAllPackages;
@@ -63,8 +70,15 @@ public class MainActivity extends AppCompatActivity {
   private DevicePropertiesInfo mDeviceProps;
   private Executor mExecutor;
 
-  private static String HEADER_FMT = "{ \"version\": \"%s\", \"%s\": %d,\n\"%s\": [\n";
+  private static final String HEADER_FMT =
+      "{ \"version\": \"%s\", \"schemaVersion\": \"%s\", \"%s\": %d,\n\"%s\": [\n";
   private static String FOOTER_STR = "\n]\n}";
+
+  static String formatHeader(@NotNull String countName, int count, @NotNull String fieldName) {
+    // Locale.US ensures `%d` always emits ASCII digits (valid JSON) regardless of device locale.
+    return String.format(Locale.US, HEADER_FMT, VERSION, SCHEMA_VERSION, countName, count,
+        fieldName);
+  }
 
 
   private boolean initialize() {
@@ -443,8 +457,7 @@ public class MainActivity extends AppCompatActivity {
     final String PKG_FILENAME = "packages.txt";
     final String PREINSTALL_FILENAME = "preinstalled_packages.txt";
 
-    String header = String.format(HEADER_FMT, VERSION, "totalPackages", mAllPackages.size(),
-        "packages");
+    String header = formatHeader("totalPackages", mAllPackages.size(), "packages");
     Utilities.writeToFile(this, PKG_FILENAME, header, false);
     int i = 0;
     String[] skip = new String[] {"ref"};
@@ -459,8 +472,8 @@ public class MainActivity extends AppCompatActivity {
     Utilities.writeToFile(this, PKG_FILENAME, FOOTER_STR, true);
 
     // write preload info to preload file.
-    header = String.format(HEADER_FMT, VERSION, "totalPreinstalledPackages",
-            mPreinstalledPackages.size(), "preinstalledPackages");
+    header = formatHeader("totalPreinstalledPackages", mPreinstalledPackages.size(),
+        "preinstalledPackages");
     Utilities.writeToFile(this, PREINSTALL_FILENAME, header, false);
     int j = 0;
     for (PackageMetadata preinstalledMetadata : mPreinstalledPackages.values()) {
@@ -479,8 +492,7 @@ public class MainActivity extends AppCompatActivity {
     final String tag = TAG + "-W_CRT";
     final String CERT_FILENAME = "certificates.txt";
 
-    String header = String.format(HEADER_FMT, VERSION, "totalCerts", mAllCertificates.size(),
-        "certs");
+    String header = formatHeader("totalCerts", mAllCertificates.size(), "certs");
     Utilities.writeToFile(this, CERT_FILENAME, header, false);
     int i = 0;
     for (String certHash : mAllCertificates.keySet()) {
@@ -507,8 +519,7 @@ public class MainActivity extends AppCompatActivity {
     final String tag = TAG + "-W_BIN";
     final String BIN_FILENAME = "binaries.txt";
 
-    String header = String.format(HEADER_FMT, this.VERSION, "totalBins", mAllBinaries.size(),
-        "bins");
+    String header = formatHeader("totalBins", mAllBinaries.size(), "bins");
     Utilities.writeToFile(this, BIN_FILENAME, header, false);
     int i = 0;
     for (String binHash : mAllBinaries.keySet()) {
@@ -528,7 +539,7 @@ public class MainActivity extends AppCompatActivity {
     final String tag = TAG + "-W_LIB";
     final String LIB_FILENAME = "libraries.txt";
 
-    String header = String.format(HEADER_FMT, VERSION, "totalLibs", mAllLibraries.size(), "libs");
+    String header = formatHeader("totalLibs", mAllLibraries.size(), "libs");
     Utilities.writeToFile(this, LIB_FILENAME, header, false);
     int i = 0;
     for (String libHash : mAllLibraries.keySet()) {
@@ -571,8 +582,7 @@ public class MainActivity extends AppCompatActivity {
   private void writeSingleInfoToFile(@NotNull String filename, @NotNull String countName,
                                      @NotNull String fieldName, @NotNull BaseInfo info,
                                      @Nullable String[] skip) {
-    StringBuilder sbToWrite = new StringBuilder(String.format(HEADER_FMT, VERSION, countName, 1,
-        fieldName));
+    StringBuilder sbToWrite = new StringBuilder(formatHeader(countName, 1, fieldName));
     sbToWrite.append(info.getJSONString(skip));
     sbToWrite.append(FOOTER_STR);
     Utilities.writeToFile(this, filename, sbToWrite.toString(), false);

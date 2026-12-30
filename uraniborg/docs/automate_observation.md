@@ -295,7 +295,15 @@ python3 automate_observation.py \
 The results are written to `packages_with_inclusion_proof_signal.txt` (or
 `preinstalled_packages_with_inclusion_proof_signal.txt` when
 `--check_preinstalled_only` is specified) inside the device's results
-directory. Each split records `"inclusion_proof_verified"` as:
+directory. The top-level JSON includes `"schemaVersion": "1.0.0"` (independent
+of Hubble's `schemaVersion` and `uraniborg/VERSION`), indicating the format
+with `source`, `totalPackages`, tri-state `inclusion_proof_verified`, and
+optional `inclusion_proof_error`. When `"schemaVersion"` is absent, treat the
+file's schema as **unknown**: `false` may or may not include splits that could
+not be checked (a file containing `null` or `inclusion_proof_error` uses the
+tri-state format, whereas one without them could be either from before PR #43
+or written on `main` between PR #43 and the addition of `"schemaVersion"`).
+Each split records `"inclusion_proof_verified"` as:
 * `true`: verified in a transparency log.
 * `false`: all applicable logs were cleanly searched and the split was not
   found (or its Merkle proof failed in `tlog.CheckRecord`, in which case

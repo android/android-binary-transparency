@@ -19,15 +19,18 @@
 This module defines objects and methods that parse outputs from Hubble
 observations and expose them as method calls to its consumers.
 
-IMPORTANT: Backwards compatibility with Hubble 1.0.0 (or any version earlier
+IMPORTANT: Backwards compatibility with Hubble 1.0.0 (or any schema earlier
 than 2.1.0) is intentionally NOT supported. Major version bumps break backwards
 compatibility by design.
 
 Within the supported 2.x range, minor versions are additive and are read on a
-best-effort basis. In particular, the `signingInfo` object introduced in 2.2.0
-is absent from 2.1.0 output; helpers that depend on it degrade gracefully (see
-`has_structured_signing_info`) rather than rejecting the observation, so that
-previously collected 2.1.0 corpora remain readable and comparable over time.
+best-effort basis. In particular, the `signingInfo` object introduced in schema
+2.2.0 is absent from 2.1.0 output; helpers that depend on it degrade gracefully
+(see `has_structured_signing_info`) rather than rejecting the observation, so
+that previously collected 2.1.0 corpora remain readable and comparable over
+time. Schema 2.3.0 adds the explicit `schemaVersion` field alongside `version`
+(the Hubble APK version); older files without `schemaVersion` fall back to
+`version`.
 """
 
 import base64
@@ -45,18 +48,20 @@ class HubbleParser:
   curating our baseline packages.
 
   NOTE: Requires Hubble output schema 2.x (>= 2.1.0). Output from Hubble 1.0.0
-  (or any version < 2.1.0) and higher major versions (>= 3.0.0) is NOT supported.
-  Schema 2.2.0 adds the `signingInfo` object; 2.1.0 output remains supported and
+  (or any schema < 2.1.0) and higher major schemas (>= 3.0.0) is NOT supported.
+  Schema 2.2.0 adds the `signingInfo` object, and schema 2.3.0 adds the
+  explicit `schemaVersion` field; 2.1.0 and 2.2.0 output remains supported and
   is handled via documented legacy fallbacks.
   """
   # Encodes the supported major version and minimum minor version (schema 2.x, >= 2.1.0).
   # Compatibility with < 2.1.0 (including 1.0.0) and >= 3.0.0 is NOT supported.
   #
-  # NOTE: Deliberately NOT bumped to 2.2.0. The 2.2.0 `signingInfo` object is purely
-  # additive and leaves `certIds` byte-for-byte unchanged, so raising this floor would
-  # invalidate every previously collected 2.1.0 observation for no correctness benefit.
+  # NOTE: Deliberately NOT bumped for additive minor schema changes (such as
+  # `signingInfo` in 2.2.0 or `schemaVersion` in 2.3.0), so previously
+  # collected 2.1.0+ observations are not needlessly invalidated.
   # Only raise this for a genuinely breaking schema change.
-  EXPECTED_VERSION = "2.1.0"
+  EXPECTED_SCHEMA_VERSION = "2.1.0"
+  EXPECTED_VERSION = EXPECTED_SCHEMA_VERSION  # Backwards-compatible alias.
 
   # The minor version that introduced the structured `signingInfo` object. Used only to
   # document/describe capability, never to reject an observation.
@@ -104,11 +109,27 @@ class HubbleParser:
   ])
 
   @staticmethod
+  def get_schema_version(info):
+    """Returns the schema version for a parsed Hubble result envelope.
+
+    Prefers `schemaVersion` when the key is present (introduced in schema
+    2.3.0), returning its value verbatim without falling back to `version` so
+    null, empty, or malformed values are rejected by `check_version()`. Falls
+    back to `version` only when `schemaVersion` is absent (legacy 2.1.0/2.2.0
+    output where Hubble version and schema version were identical).
+    """
+    if not isinstance(info, dict):
+      return None
+    if "schemaVersion" in info:
+      return info["schemaVersion"]
+    return info.get("version")
+
+  @staticmethod
   def check_version(version_str):
     try:
       version_str_comps = [int(c) for c in version_str.split(".")]
       expected_version_comps = [
-          int(c) for c in HubbleParser.EXPECTED_VERSION.split(".")
+          int(c) for c in HubbleParser.EXPECTED_SCHEMA_VERSION.split(".")
       ]
       if len(version_str_comps) < 2:
         return False
@@ -266,7 +287,7 @@ class HubbleParser:
     if not HubbleParser.has_structured_signing_info(package):
       if logger:
         logger.debug(
-            "Package %s has no structured signingInfo (legacy Hubble output "
+            "Package %s has no structured signingInfo (legacy Hubble schema "
             "< %s); classifying signing mode as UNKNOWN",
             package.get("name", "<unknown>"),
             HubbleParser.SIGNING_INFO_MIN_VERSION)
@@ -428,6 +449,7 @@ class HubbleParser:
     self._platform_signatures = None
     self._shared_uid_packages = None
     self._output_version = None
+    self._schema_version = None
 
     # do a bit of sanity check
     logger.debug("normalize: %s", self.normalize)
@@ -483,6 +505,7 @@ class HubbleParser:
     """
     logger = self.logger
     self._output_version = None
+    self._schema_version = None
     self._platform_signature = ""
     self._platform_signatures = None
     self._shared_uid_packages = None
@@ -822,25 +845,43 @@ class HubbleParser:
 
   def read_in_json(self, path):
     logger = self.logger
-    buff = ""
     with open(path, "r") as f_in:
-      buff = f_in.read()
-    info = json.loads(buff)
-    version = info["version"]
-    if not HubbleParser.check_version(version):
-      expected_major = HubbleParser.EXPECTED_VERSION.split(".")[0]
-      logger.error(
-          "Hubble output version %s in %s is NOT supported (requires schema "
-          "%s.x, >= %s; compatibility with 1.0.0/earlier versions and higher "
-          "major versions is not supported).",
-          version, path, expected_major, HubbleParser.EXPECTED_VERSION)
+      info = json.loads(f_in.read())
+    if not isinstance(info, dict):
+      logger.error("Expected a JSON object in %s.", path)
       return None
-    if self._output_version is None:
-      self._output_version = version
-    elif self._output_version != version:
+    schema_version = HubbleParser.get_schema_version(info)
+    hubble_version = info.get("version")
+    if not HubbleParser.check_version(schema_version):
+      expected_major = HubbleParser.EXPECTED_SCHEMA_VERSION.split(".")[0]
+      logger.error(
+          "Hubble output schema version %r in %s is NOT supported (requires "
+          "schema %s.x, >= %s; compatibility with 1.0.0/earlier versions and "
+          "higher major versions is not supported).",
+          schema_version, path, expected_major,
+          HubbleParser.EXPECTED_SCHEMA_VERSION)
+      return None
+    mismatches = []
+    if self._schema_version is None:
+      self._schema_version = schema_version
+    elif self._schema_version != schema_version:
+      mismatches.append(
+          "schemaVersion %s (expected %s)" % (
+              schema_version, self._schema_version))
+    if hubble_version is not None:
+      if self._output_version is None:
+        self._output_version = hubble_version
+      elif self._output_version != hubble_version:
+        # Avoid repeating the same value twice for legacy files without an
+        # explicit schemaVersion.
+        if "schemaVersion" in info or not mismatches:
+          mismatches.append(
+              "version %s (expected %s)" % (
+                  hubble_version, self._output_version))
+    if mismatches:
       logger.warning(
-          "Hubble output version mismatch in %s: %s (expected %s)",
-          path, version, self._output_version)
+          "Hubble output version mismatch in %s: %s",
+          path, "; ".join(mismatches))
     return info
 
   def parse_json(self, path, item_type):

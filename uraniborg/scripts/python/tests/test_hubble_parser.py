@@ -22,6 +22,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import sys
 from unittest import mock
 import pytest
@@ -45,10 +46,37 @@ def parser(logger: logging.Logger) -> HubbleParser:
 
 
 def test_expected_version_constant():
-  # The floor stays at 2.1.0: the 2.2.0 `signingInfo` object is purely additive,
-  # so bumping this would needlessly invalidate every 2.1.0 corpus.
+  # The floor stays at 2.1.0: additive minor changes (such as 2.2.0
+  # `signingInfo` and 2.3.0 `schemaVersion`) must not invalidate 2.1.0+ corpora.
+  assert HubbleParser.EXPECTED_SCHEMA_VERSION == "2.1.0"
   assert HubbleParser.EXPECTED_VERSION == "2.1.0"
   assert HubbleParser.SIGNING_INFO_MIN_VERSION == "2.2.0"
+
+
+def test_get_schema_version():
+  # Prefers explicit schemaVersion when present.
+  assert HubbleParser.get_schema_version(
+      {"version": "2.3.1", "schemaVersion": "2.3.0"}
+  ) == "2.3.0"
+  assert HubbleParser.get_schema_version({"schemaVersion": "2.3.0"}) == "2.3.0"
+
+  # Falls back to version only when the schemaVersion key is absent.
+  assert HubbleParser.get_schema_version({"version": "2.2.0"}) == "2.2.0"
+  assert HubbleParser.get_schema_version({}) is None
+  assert HubbleParser.get_schema_version(["not-a-dict"]) is None
+  assert HubbleParser.get_schema_version(None) is None
+
+  # When schemaVersion is present (even if null, empty, or non-string), return
+  # it verbatim without silently falling back to version.
+  assert HubbleParser.get_schema_version(
+      {"version": "2.2.0", "schemaVersion": None}
+  ) is None
+  assert HubbleParser.get_schema_version(
+      {"version": "2.2.0", "schemaVersion": ""}
+  ) == ""
+  assert HubbleParser.get_schema_version(
+      {"version": "2.2.0", "schemaVersion": 2}
+  ) == 2
 
 
 def test_check_version():
@@ -434,6 +462,136 @@ def test_state_helpers_when_only_preinstalled_parsed_or_unpopulated(
     parser.read_in_json(str(f2))
     assert parser._output_version == "2.2.0"
     mock_warn.assert_called_once()
+
+
+def test_read_in_json_decoupled_schema_version_and_validation(
+    logger: logging.Logger, tmp_path: Path
+):
+  """Verifies read_in_json validates schemaVersion independently of version."""
+  # Tests the updated parser's decoupling (not that shipping Hubble 3.0.0 is
+  # safe for older parsers that only read `version` and reject >= 3.0.0).
+  decoupled = tmp_path / "decoupled.txt"
+  decoupled.write_text(json.dumps({"version": "3.0.0", "schemaVersion": "2.3.0"}))
+  parser = HubbleParser(logger)
+  assert parser.read_in_json(str(decoupled)) is not None
+  assert parser._schema_version == "2.3.0"
+  assert parser._output_version == "3.0.0"
+
+  # Explicit schemaVersion without `version` is accepted.
+  schema_only = tmp_path / "schema_only.txt"
+  schema_only.write_text(json.dumps({"schemaVersion": "2.3.0"}))
+  parser = HubbleParser(logger)
+  assert parser.read_in_json(str(schema_only)) is not None
+  assert parser._schema_version == "2.3.0"
+  assert parser._output_version is None
+
+  # Unsupported schemaVersion is rejected even when `version` is 2.3.0.
+  unsupported = tmp_path / "unsupported.txt"
+  unsupported.write_text(json.dumps({"version": "2.3.0", "schemaVersion": "3.0.0"}))
+  parser = HubbleParser(logger)
+  with mock.patch.object(logger, "error") as mock_error:
+    assert parser.read_in_json(str(unsupported)) is None
+    mock_error.assert_called_once()
+    assert "NOT supported" in mock_error.call_args[0][0]
+
+  # Corrupt or malformed explicit schemaVersion must NOT fall back to `version`.
+  for bad_schema in (None, "", 2, "invalid", "2.0.1"):
+    bad_file = tmp_path / "bad.txt"
+    bad_file.write_text(json.dumps({"version": "2.2.0", "schemaVersion": bad_schema}))
+    parser = HubbleParser(logger)
+    with mock.patch.object(logger, "error") as mock_error:
+      assert parser.read_in_json(str(bad_file)) is None
+      mock_error.assert_called_once()
+
+  # Missing both fields and non-dict JSON roots are rejected cleanly.
+  missing = tmp_path / "missing.txt"
+  missing.write_text(json.dumps({"packages": []}))
+  parser = HubbleParser(logger)
+  with mock.patch.object(logger, "error") as mock_error:
+    assert parser.read_in_json(str(missing)) is None
+    mock_error.assert_called_once()
+
+  non_dict = tmp_path / "non_dict.txt"
+  non_dict.write_text(json.dumps([1, 2, 3]))
+  parser = HubbleParser(logger)
+  with mock.patch.object(logger, "error") as mock_error:
+    assert parser.read_in_json(str(non_dict)) is None
+    mock_error.assert_called_once()
+
+
+def test_read_in_json_mismatch_warnings_and_reset(
+    logger: logging.Logger, tmp_path: Path
+):
+  """Verifies cross-file mismatch warnings for schemaVersion and version, and reset."""
+  f_base = tmp_path / "base.txt"
+  f_diff_hubble = tmp_path / "diff_hubble.txt"
+  f_diff_schema = tmp_path / "diff_schema.txt"
+  f_legacy = tmp_path / "legacy.txt"
+  f_base.write_text(json.dumps({"version": "2.3.0", "schemaVersion": "2.3.0"}))
+  f_diff_hubble.write_text(json.dumps({"version": "2.3.1", "schemaVersion": "2.3.0"}))
+  f_diff_schema.write_text(json.dumps({"version": "2.3.0", "schemaVersion": "2.4.0"}))
+  f_legacy.write_text(json.dumps({"version": "2.2.0"}))
+
+  # Mixed Hubble APK version with the same schemaVersion warns once.
+  p1 = HubbleParser(logger)
+  p1.read_in_json(str(f_base))
+  with mock.patch.object(logger, "warning") as mock_warn:
+    p1.read_in_json(str(f_diff_hubble))
+    mock_warn.assert_called_once()
+    assert "version 2.3.1" in mock_warn.call_args[0][2]
+
+  # Mixed schemaVersion with the same Hubble APK version warns once.
+  p2 = HubbleParser(logger)
+  p2.read_in_json(str(f_base))
+  with mock.patch.object(logger, "warning") as mock_warn:
+    p2.read_in_json(str(f_diff_schema))
+    mock_warn.assert_called_once()
+    assert "schemaVersion 2.4.0" in mock_warn.call_args[0][2]
+
+  # Mixed legacy file followed by new file warns once mentioning both fields.
+  p3 = HubbleParser(logger)
+  p3.read_in_json(str(f_legacy))
+  with mock.patch.object(logger, "warning") as mock_warn:
+    p3.read_in_json(str(f_base))
+    mock_warn.assert_called_once()
+    detail = mock_warn.call_args[0][2]
+    assert "schemaVersion 2.3.0" in detail
+    assert "version 2.3.0" in detail
+
+  # parse_hubble_output resets both anchored versions before reading.
+  empty_dir = tmp_path / "empty"
+  empty_dir.mkdir()
+  assert p1.parse_hubble_output(str(empty_dir)) is False
+  assert p1._schema_version is None
+  assert p1._output_version is None
+
+
+def test_hubble_version_constants_stay_in_sync():
+  """Prevents drift between build.gradle versionName and MainActivity.VERSION.
+
+  Deliberately does NOT require equality with uraniborg/VERSION or between
+  MainActivity.VERSION and MainActivity.SCHEMA_VERSION, which may diverge.
+  """
+  uraniborg_dir = Path(__file__).resolve().parents[3]
+  gradle_text = (
+      uraniborg_dir / "AndroidStudioProject/Hubble/app/build.gradle"
+  ).read_text()
+  main_text = (
+      uraniborg_dir
+      / "AndroidStudioProject/Hubble/app/src/main/java/com/uraniborg/hubble/MainActivity.java"
+  ).read_text()
+
+  gradle_match = re.search(r'\bversionName\s+"([^"]+)"', gradle_text)
+  version_match = re.search(r'\bstatic final String VERSION\s*=\s*"([^"]+)"', main_text)
+  schema_match = re.search(
+      r'\bstatic final String SCHEMA_VERSION\s*=\s*"([^"]+)"', main_text
+  )
+  assert gradle_match is not None
+  assert version_match is not None
+  assert schema_match is not None
+
+  assert version_match.group(1) == gradle_match.group(1)
+  assert HubbleParser.check_version(schema_match.group(1)) is True
 
 
 def test_signing_lineage_vs_cosigning_classification_and_helpers(
