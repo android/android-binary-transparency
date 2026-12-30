@@ -388,8 +388,16 @@ class PixelFactoryImageVerifyTest(unittest.TestCase):
     self.assertIn('Build fingerprint extraction failed.', out)
 
   def test_verify_and_digest_invoke_avbtool_via_sys_executable(self):
+    def fake_run(args, success_msg, fail_msg):
+      del success_msg, fail_msg
+      if '--output' in args:
+        out_path = args[args.index('--output') + 1]
+        with open(out_path, 'w', encoding='utf-8') as f_out:
+          f_out.write('deadbeef\n')
+      return True, ''
+
     with mock.patch.object(
-        self.verifier, '_run_command', return_value=(True, 'deadbeef\n')
+        self.verifier, '_run_command', side_effect=fake_run
     ) as mock_run:
       self.assertTrue(self.verifier._verify_vbmeta_partitions(self.image_dir))
       self.assertEqual(
@@ -400,10 +408,18 @@ class PixelFactoryImageVerifyTest(unittest.TestCase):
         mock_run.call_args_list[0][0][0][:3],
         [sys.executable, self.verifier.avbtool_path, 'verify_image'],
     )
+    digest_args = mock_run.call_args_list[1][0][0]
     self.assertEqual(
-        mock_run.call_args_list[1][0][0][:3],
+        digest_args[:3],
         [sys.executable, self.verifier.avbtool_path, 'calculate_vbmeta_digest'],
     )
+    self.assertIn('--output', digest_args)
+
+  def test_calculate_vbmeta_digest_returns_none_on_failure(self):
+    with mock.patch.object(
+        self.verifier, '_run_command', return_value=(False, '')
+    ):
+      self.assertIsNone(self.verifier._calculate_vbmeta_digest(self.image_dir))
 
   def test_scan_across_chunk_boundary(self):
     content = (
