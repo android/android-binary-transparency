@@ -3,26 +3,41 @@ After successful invocation of Hubble app, 8 text files should be produced. For
 convenience, the content of the text file are essetentially JSON. Therefore, you
 can also use your favorite JSON parsing or viewing tools to navigate the results.
 
-All result files have the following format. It has a version that allows the
-reader to identify which version of Hubble that produced the result (in case of
-changes in the future). It then has a total field describing the number of
-elements of the type of result. This should help detect very basic transmission
-errors that leads to truncation of file, for example.
+All result files share a common top-level JSON envelope:
+
+- `version`: The Hubble APK version (`versionName`) that produced the file,
+  kept for provenance and debugging.
+- `schemaVersion`: *(added in schema `2.3.0`; absent in `<= 2.2.0` output)*
+  The semantic version (`MAJOR.MINOR.PATCH`) of the result-file format and
+  field contract. `version`, `schemaVersion`, and `uraniborg/VERSION` evolve
+  independently (for example, a Hubble-only bugfix release `2.3.1` still emits
+  `"schemaVersion": "2.3.0"`). Keep Hubble's `versionName` at `2.x` while the
+  schema is `2.x`, unless you are ready to break older parsers that only read
+  `version`.
+- A count field (such as `totalPackages`, `totalCerts`, or `totalBins`)
+  describing the number of elements in the array, which helps detect basic
+  transmission errors such as truncation.
 
 > [!IMPORTANT]
 > **Version Compatibility (Schema `2.x`, `>= 2.1.0` Required):** Uraniborg's
 > parser (`hubble_parser.py`) and automation tools require Hubble result files
 > matching **schema `2.x` (`>= 2.1.0`)** (which include
-> `preinstalled_packages.txt`, `isUpdatedSystemApp`, and `isApex`). Major
-> version bumps break compatibility; output from Hubble `1.0.0` (or any version
-> `< 2.1.0`) and higher major versions (`>= 3.0.0`) is **not supported**.
+> `preinstalled_packages.txt`, `isUpdatedSystemApp`, and `isApex`). When
+> reading a file, resolve the schema version from `schemaVersion` whenever the
+> key is present, and fall back to `version` **only when `schemaVersion` is
+> absent** (legacy `<= 2.2.0` output, where Hubble version and schema version
+> were identical). If `schemaVersion` is present as `null`, empty, non-string,
+> or an unsupported version, reject it rather than falling back to `version`.
+> Major version bumps break compatibility; output from Hubble `1.0.0` (or any
+> schema `< 2.1.0`) and higher major schemas (`>= 3.0.0`) is **not supported**.
 >
 > Minor versions within `2.x` are **additive** and never raise the supported
 > floor, so previously collected corpora remain readable and comparable over
 > time. Schema `2.2.0` adds the structured `signingInfo` object (lineage vs.
 > co-signer metadata) while leaving `certIds` unchanged; when reading `2.1.0`
 > output, signing-mode helpers report `UNKNOWN` rather than rejecting the
-> observation.
+> observation. Schema `2.3.0` adds the top-level `schemaVersion` field while
+> leaving all entry fields unchanged.
 
 <!-- TODO: Remove legacy categorization / baseline helpers in scripts/python/hubble_parser.py and legacy scoring metrics PDF in docs/. -->
 

@@ -32,6 +32,15 @@ OUTPUT_FILENAME = 'packages_with_inclusion_proof_signal.txt'
 PREINSTALLED_OUTPUT_FILENAME = (
     'preinstalled_packages_with_inclusion_proof_signal.txt'
 )
+# Format/contract version of *_with_inclusion_proof_signal.txt. Independent of
+# Hubble's schemaVersion and uraniborg/VERSION. Schema 1.0.0 includes `source`,
+# `totalPackages`, tri-state `inclusion_proof_verified` (true/false/null), and
+# optional `inclusion_proof_error`. When `schemaVersion` is absent, the format
+# is unknown: `false` may or may not include splits that could not be checked
+# (a file containing `null` or `inclusion_proof_error` uses the tri-state
+# format, while one without them could be either pre-PR #43 or written on
+# `main` before this field was added).
+SIGNAL_SCHEMA_VERSION = '1.0.0'
 # progress(done, total); see perform_inclusion_proof_check().
 ProgressCallback = Callable[[int, int], None]
 DEFAULT_PREFETCH_CONCURRENCY = 16
@@ -685,6 +694,7 @@ def perform_inclusion_proof_check(
           filtered_packages.append(pkg_info)
 
   output_json = {
+      "schemaVersion": SIGNAL_SCHEMA_VERSION,
       "source": os.path.basename(packages_file_path),
       "totalPackages": len(filtered_packages),
       "packages": filtered_packages,

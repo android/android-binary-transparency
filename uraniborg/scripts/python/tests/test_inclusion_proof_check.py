@@ -344,6 +344,7 @@ def test_perform_inclusion_proof_check_with_prefetch(
   output_file = tmp_path / inclusion_proof_check.OUTPUT_FILENAME
   assert output_file.exists()
   result_json = json.loads(output_file.read_text())
+  assert result_json["schemaVersion"] == inclusion_proof_check.SIGNAL_SCHEMA_VERSION
   assert result_json["packages"][0]["splits"][0]["inclusion_proof_verified"] is True
 
 
@@ -376,6 +377,7 @@ def test_perform_inclusion_proof_check_prefetch_disabled(
   output_file = tmp_path / inclusion_proof_check.OUTPUT_FILENAME
   assert output_file.exists()
   result_json = json.loads(output_file.read_text())
+  assert result_json["schemaVersion"] == inclusion_proof_check.SIGNAL_SCHEMA_VERSION
   assert result_json["packages"][0]["splits"][0]["inclusion_proof_verified"] is True
 
 
@@ -407,6 +409,7 @@ def test_perform_inclusion_proof_check_fail_open_on_prefetch_failure(
   output_file = tmp_path / inclusion_proof_check.OUTPUT_FILENAME
   assert output_file.exists()
   result_json = json.loads(output_file.read_text())
+  assert result_json["schemaVersion"] == inclusion_proof_check.SIGNAL_SCHEMA_VERSION
   assert result_json["packages"][0]["splits"][0]["inclusion_proof_verified"] is True
 
 
@@ -449,6 +452,7 @@ def test_perform_inclusion_proof_check_empty_packages_list_skips_prefetch_and_su
   assert output_file.exists()
   result_json = json.loads(output_file.read_text())
   assert result_json == {
+      "schemaVersion": "1.0.0",
       "source": "packages.txt",
       "totalPackages": 0,
       "packages": [],
@@ -509,6 +513,7 @@ def test_perform_inclusion_proof_check_with_preinstalled_packages_and_metadata(
   output_file = tmp_path / inclusion_proof_check.PREINSTALLED_OUTPUT_FILENAME
   assert output_file.exists()
   result_json = json.loads(output_file.read_text())
+  assert result_json["schemaVersion"] == inclusion_proof_check.SIGNAL_SCHEMA_VERSION
   assert result_json["source"] == "preinstalled_packages.txt"
   assert result_json["totalPackages"] == 2
   assert len(result_json["packages"]) == 2
@@ -1245,6 +1250,7 @@ def test_perform_inclusion_proof_check_prefetch_pin_mismatch_succeeds_if_all_in_
   output_file = tmp_path / inclusion_proof_check.OUTPUT_FILENAME
   assert output_file.exists()
   result_json = json.loads(output_file.read_text())
+  assert result_json["schemaVersion"] == inclusion_proof_check.SIGNAL_SCHEMA_VERSION
   assert result_json["packages"][0]["splits"][0]["inclusion_proof_verified"] is True
 
 
