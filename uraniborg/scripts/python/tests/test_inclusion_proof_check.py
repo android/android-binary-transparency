@@ -1086,5 +1086,188 @@ def test_main_restores_sigterm_handler_on_exception(
   assert signal.getsignal(signal.SIGTERM) == before
 
 
+_PIN_MISMATCH_STDERR = (
+    "2026/12/29 18:00:00 ERROR FAILURE: archived log checkpoint does not match "
+    "pinned root error=\"pinned checkpoint root mismatch for google_1p_apk "
+    "(2026/01): got size=1 hash=AAAA, want size=1797152 hash=BBBB\"\n"
+)
+
+
+def test_run_verifier_raises_on_pinned_root_mismatch(
+    tmp_path: Path, logger: logging.Logger
+):
+  payload_file = tmp_path / "payload.txt"
+  payload_file.write_text("hash\nSHA256(APK)\ncom.example\n1\n")
+
+  with mock.patch(
+      "subprocess.Popen",
+      _fake_popen(lambda cmd: (1, "", _PIN_MISMATCH_STDERR))):
+    with pytest.raises(inclusion_proof_check.PinnedRootMismatchError,
+                       match="pinned checkpoint root mismatch"):
+      inclusion_proof_check.run_verifier(
+          "/path/to/verifier", str(payload_file), logger)
+
+
+def test_run_verifier_ignores_pin_mismatch_message_on_zero_exit(
+    tmp_path: Path, logger: logging.Logger
+):
+  payload_file = tmp_path / "payload.txt"
+  payload_file.write_text("hash\nSHA256(APK)\ncom.example\n1\n")
+
+  with mock.patch(
+      "subprocess.Popen",
+      _fake_popen(lambda cmd: (0, "OK. inclusion check success!",
+                               _PIN_MISMATCH_STDERR))):
+    assert inclusion_proof_check.run_verifier(
+        "/path/to/verifier", str(payload_file), logger) is True
+
+
+def test_batch_ignores_pin_mismatch_message_on_zero_exit(
+    tmp_path: Path, logger: logging.Logger
+):
+  packages_file = _write_packages(tmp_path / "packages.txt", _many_packages())
+
+  def batch_for(cmd):
+    payloads = _batch_payloads(cmd)
+    lines = [_batch_result(i, p.split("\n")[0].endswith("-ok"))
+             for i, p in enumerate(payloads)]
+    return 0, lines, _PIN_MISMATCH_STDERR
+
+  with mock.patch(
+      "subprocess.Popen",
+      _fake_popen(lambda cmd: pytest.fail("per-split run"), batch_for)):
+    assert inclusion_proof_check.perform_inclusion_proof_check(
+        "/path/to/verifier", str(packages_file), logger, prefetch=False) is True
+  assert _results_by_hash(tmp_path) == _MANY_PACKAGES_RESULTS
+
+
+def test_perform_inclusion_proof_check_batch_pinned_root_mismatch_aborts(
+    tmp_path: Path, logger: logging.Logger, caplog: pytest.LogCaptureFixture
+):
+  packages_file = _write_packages(tmp_path / "packages.txt", _many_packages())
+
+  def batch_for(cmd):
+    # Partial 2026/02 result emitted before 2026/01 triggers a pin mismatch.
+    return 1, [_batch_result(1, True)], _PIN_MISMATCH_STDERR
+
+  with caplog.at_level(logging.INFO, logger=logger.name):
+    with mock.patch(
+        "subprocess.Popen",
+        _fake_popen(lambda cmd: pytest.fail("unexpected per-split fallback"),
+                    batch_for)) as popen:
+      ok = inclusion_proof_check.perform_inclusion_proof_check(
+          "/path/to/verifier", str(packages_file), logger, prefetch=False)
+
+  assert ok is False
+  assert _split_cmds(popen) == []
+  assert not (tmp_path / inclusion_proof_check.OUTPUT_FILENAME).exists()
+  errors = [r.getMessage() for r in caplog.records
+            if r.levelno == logging.ERROR]
+  assert len(errors) == 1
+  assert "pinned checkpoint root mismatch" in errors[0]
+
+
+def test_perform_inclusion_proof_check_pinned_root_mismatch_removes_stale_output(
+    tmp_path: Path, logger: logging.Logger, caplog: pytest.LogCaptureFixture
+):
+  packages_file = _write_packages(tmp_path / "packages.txt", _many_packages())
+  stale_output = tmp_path / inclusion_proof_check.OUTPUT_FILENAME
+  stale_output.write_text(json.dumps({"source": "packages.txt", "packages": []}))
+
+  def batch_for(cmd):
+    return 1, [], _PIN_MISMATCH_STDERR
+
+  with caplog.at_level(logging.INFO, logger=logger.name):
+    with mock.patch(
+        "subprocess.Popen",
+        _fake_popen(lambda cmd: pytest.fail("unexpected per-split fallback"),
+                    batch_for)):
+      ok = inclusion_proof_check.perform_inclusion_proof_check(
+          "/path/to/verifier", str(packages_file), logger, prefetch=False)
+
+  assert ok is False
+  assert not stale_output.exists()
+  assert any("Removed stale inclusion proof results file" in r.getMessage()
+             for r in caplog.records)
+
+
+def test_perform_inclusion_proof_check_per_split_pinned_root_mismatch_aborts(
+    tmp_path: Path, logger: logging.Logger, caplog: pytest.LogCaptureFixture
+):
+  packages_file = _write_packages(tmp_path / "packages.txt", _many_packages())
+
+  with caplog.at_level(logging.INFO, logger=logger.name):
+    with mock.patch(
+        "subprocess.Popen",
+        _fake_popen(lambda cmd: (1, "", _PIN_MISMATCH_STDERR))) as popen:
+      ok = inclusion_proof_check.perform_inclusion_proof_check(
+          "/path/to/verifier", str(packages_file), logger, prefetch=False)
+
+  assert ok is False
+  # Stopped on the very first split without running the remaining five.
+  assert len(_split_cmds(popen)) == 1
+  assert not (tmp_path / inclusion_proof_check.OUTPUT_FILENAME).exists()
+  errors = [r.getMessage() for r in caplog.records
+            if r.levelno == logging.ERROR]
+  assert len(errors) == 1
+  assert "pinned checkpoint root mismatch" in errors[0]
+
+
+@mock.patch("subprocess.run")
+def test_perform_inclusion_proof_check_prefetch_pin_mismatch_succeeds_if_all_in_202602(
+    mock_run: mock.MagicMock, tmp_path: Path, logger: logging.Logger
+):
+  mock_run.return_value = mock.Mock(
+      returncode=1, stdout="", stderr=_PIN_MISMATCH_STDERR)
+  packages_file = _write_packages(tmp_path / "packages.txt", [{
+      "name": "com.google.android.gm",
+      "versionCode": 123,
+      "splits": [{"hash": "abc123hash"}],
+  }])
+
+  def batch_for(cmd):
+    return 0, [_batch_result(0, True, log="google_1p_apk (2026/02 Tessera)")], ""
+
+  with mock.patch(
+      "subprocess.Popen",
+      _fake_popen(lambda cmd: pytest.fail("per-split run"), batch_for)):
+    ok = inclusion_proof_check.perform_inclusion_proof_check(
+        "/path/to/verifier", str(packages_file), logger, prefetch=True)
+
+  assert ok is True
+  output_file = tmp_path / inclusion_proof_check.OUTPUT_FILENAME
+  assert output_file.exists()
+  result_json = json.loads(output_file.read_text())
+  assert result_json["packages"][0]["splits"][0]["inclusion_proof_verified"] is True
+
+
+def test_main_exits_one_on_pinned_root_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+  packages_file = _write_packages(tmp_path / "packages.txt", [{
+      "name": "com.google.android.gm",
+      "versionCode": 123,
+      "splits": [{"hash": "abc123hash"}],
+  }])
+  monkeypatch.setattr(
+      sys,
+      "argv",
+      [
+          "inclusion_proof_check.py",
+          f"--packages_file={packages_file}",
+          "--verifier_path=/path/to/verifier",
+          "--no_prefetch",
+      ],
+  )
+  with mock.patch(
+      "subprocess.Popen",
+      _fake_popen(lambda cmd: pytest.fail("per-split run"),
+                  lambda cmd: (1, [], _PIN_MISMATCH_STDERR))):
+    with pytest.raises(SystemExit) as exc_info:
+      inclusion_proof_check.main()
+  assert exc_info.value.code == 1
+  assert not (tmp_path / inclusion_proof_check.OUTPUT_FILENAME).exists()
+
+
 if __name__ == "__main__":
   sys.exit(pytest.main([__file__]))

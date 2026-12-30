@@ -42,6 +42,24 @@ DEFAULT_PREFETCH_TIMEOUT = 600
 _BATCH_UNSUPPORTED_EXIT_CODE = 2
 _BATCH_UNSUPPORTED_MESSAGE = "flag provided but not defined: -payloads_path"
 
+# Substring emitted by `verifier` on stderr when an archived transparency log
+# shard's fetched checkpoint does not match its pinned tree size and root hash.
+# Matches `errPinnedRootMismatch` in verifier_tools/verify/cmd/verifier/verifier.go;
+# keep both files in sync if this message ever changes.
+_PINNED_ROOT_MISMATCH_MESSAGE = "pinned checkpoint root mismatch"
+
+
+class PinnedRootMismatchError(RuntimeError):
+  """Raised when an archived log checkpoint fails its pinned-root check."""
+
+
+def _extract_pin_mismatch_line(stderr: str) -> str:
+  """Returns the stderr line describing a pinned checkpoint root mismatch."""
+  for line in stderr.splitlines():
+    if _PINNED_ROOT_MISMATCH_MESSAGE in line:
+      return line.strip()
+  return stderr.strip()
+
 
 class _SplitJob(NamedTuple):
   """One APK split to verify."""
@@ -133,6 +151,10 @@ def run_verifier(verifier_executable: str, payload_path: str,
   Returns:
     True if the inclusion proof succeeded; False if it failed or the verifier
     could not be run.
+
+  Raises:
+    PinnedRootMismatchError: if the verifier exited non-zero because an
+      archived transparency log checkpoint did not match its pinned root.
   """
   what = label or payload_path
   try:
@@ -153,6 +175,8 @@ def run_verifier(verifier_executable: str, payload_path: str,
         raise
     logger.debug("%s: Verifier stdout: %s", what, stdout)
     logger.debug("%s: Verifier stderr: %s", what, stderr)
+    if process.returncode != 0 and _PINNED_ROOT_MISMATCH_MESSAGE in stderr:
+      raise PinnedRootMismatchError(_extract_pin_mismatch_line(stderr))
     if ("OK. inclusion check success!" in stdout or
         "OK. inclusion check success!" in stderr):
       logger.debug("%s: Verifier check passed.", what)
@@ -160,6 +184,8 @@ def run_verifier(verifier_executable: str, payload_path: str,
     else:
       logger.debug("%s: Verifier check failed.", what)
       return False
+  except PinnedRootMismatchError:
+    raise
   except FileNotFoundError:
     logger.error("%s: `%s` command not found.", what, verifier_executable)
     return False
@@ -228,6 +254,10 @@ def _verify_splits_batch(jobs: list, verifier_executable: str,
     if it stopped early or printed malformed results. Empty if the verifier
     executable is missing or not executable: then every job is reported as
     not verified, since running it per split would fail the same way.
+
+  Raises:
+    PinnedRootMismatchError: if the batch verifier exited non-zero because an
+      archived transparency log checkpoint did not match its pinned root.
   """
   reported = set()
   returncode = None
@@ -296,6 +326,8 @@ def _verify_splits_batch(jobs: list, verifier_executable: str,
     stderr = stderr_file.read()
 
   logger.debug("Batch verifier stderr: %s", stderr)
+  if returncode and _PINNED_ROOT_MISMATCH_MESSAGE in stderr:
+    raise PinnedRootMismatchError(_extract_pin_mismatch_line(stderr))
   remaining = [job for i, job in enumerate(jobs) if i not in reported]
   if (returncode == _BATCH_UNSUPPORTED_EXIT_CODE and not reported and
       _BATCH_UNSUPPORTED_MESSAGE in stderr):
@@ -325,6 +357,10 @@ def _verify_splits(jobs: list, verifier_executable: str,
   If interrupted (KeyboardInterrupt, or an exception raised by a SIGTERM
   handler), the running verifier is killed, no more are started, and the
   exception propagates.
+
+  Raises:
+    PinnedRootMismatchError: if the verifier aborted because an archived
+      transparency log checkpoint did not match its pinned root.
   """
   total = len(jobs)
   done_count = 0
@@ -388,7 +424,9 @@ def perform_inclusion_proof_check(
 
   Returns:
     True if the input file was valid and inclusion proof results were
-    successfully written to disk, False otherwise.
+    successfully written to disk; False on input errors, I/O errors, or a
+    pinned checkpoint root mismatch (in which case any pre-existing results
+    file at the target output path is removed).
   """
   if not os.path.isfile(packages_file_path):
     logger.error("%s not found at %s", os.path.basename(packages_file_path),
@@ -467,11 +505,30 @@ def perform_inclusion_proof_check(
           payload=payload,
           label=_split_label(package_name, split, index, len(splits))))
 
+  output_filename = (
+      PREINSTALLED_OUTPUT_FILENAME if preinstalled_only else OUTPUT_FILENAME
+  )
+  output_path = os.path.join(os.path.dirname(packages_file_path),
+                             output_filename)
+
   if jobs:
     logger.info("Verifying %d APK split(s) in one batch verifier run...",
                 len(jobs))
-  _verify_splits(jobs, verifier_executable, logger, cache_dir,
-                 progress=progress)
+  try:
+    _verify_splits(jobs, verifier_executable, logger, cache_dir,
+                   progress=progress)
+  except PinnedRootMismatchError as e:
+    logger.error("Inclusion proof check aborted due to pinned checkpoint "
+                 "root mismatch: %s", e)
+    if os.path.exists(output_path):
+      try:
+        os.remove(output_path)
+        logger.info("Removed stale inclusion proof results file at %s",
+                    output_path)
+      except OSError as remove_err:
+        logger.warning("Failed to remove stale inclusion proof results file "
+                       "at %s: %s", output_path, remove_err)
+    return False
 
   filtered_packages = []
   for p in packages_list:
@@ -497,11 +554,6 @@ def perform_inclusion_proof_check(
       "packages": filtered_packages,
   }
 
-  output_filename = (
-      PREINSTALLED_OUTPUT_FILENAME if preinstalled_only else OUTPUT_FILENAME
-  )
-  output_path = os.path.join(os.path.dirname(packages_file_path),
-                             output_filename)
   try:
     with open(output_path, "w") as f_out:
       json.dump(output_json, f_out, indent=2)
@@ -518,7 +570,8 @@ def main():
                   "pre-fetches and caches transparency log entries locally "
                   "before verifying individual package splits. Exits 0 when "
                   "results are written to disk (even if individual splits fail "
-                  "verification) and exits 1 only on input or execution errors.",
+                  "verification) and exits 1 on input errors, execution "
+                  "errors, or a pinned checkpoint root mismatch.",
       formatter_class=argparse.ArgumentDefaultsHelpFormatter)
   parser.add_argument("--packages_file", required=True,
                       help="Path to packages.txt file.")

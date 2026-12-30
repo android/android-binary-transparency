@@ -22,7 +22,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -63,7 +65,25 @@ const (
 	PackageInfoFilename              = "package_info.txt"
 	PackageInfo2Filename             = "package_info2.txt"
 	ModuleInfoFilename               = "module_info.txt"
+
+	// Archived ECDSA P-256 shard checkpoints, sealed and re-verified on 2026-12-29
+	// (both checkpoint signature and full RFC 6962 Merkle root recomputation).
+	PinnedTreeSizeG1PJWT               uint64 = 134
+	PinnedRootHashG1PJWT                      = "WddUpZSJPJPm93SLwoCdKv+oJqPEqie52TZTIVNOhok="
+	PinnedTreeSizeG1PJWT202601         uint64 = 283
+	PinnedRootHashG1PJWT202601                = "NmIfFdRtoXo3b9XG21glcf44SisPS8zdCWL3zh0DRsg="
+	PinnedTreeSizeG1PAPK202601         uint64 = 1797152
+	PinnedRootHashG1PAPK202601                = "IkmuYB2xKKEOLiaQkIho1o9/uGjrKDbk8xa3xXaFeHY="
+	PinnedTreeSizeMainlineModule202601 uint64 = 818
+	PinnedRootHashMainlineModule202601        = "C5Ls++i3v7AdJyHABFARskprKfoUPgpILOFTATIxj2k="
 )
+
+// errPinnedRootMismatch is returned when a fetched checkpoint for an archived
+// shard does not match its pinned tree size and root hash.
+// NOTE: uraniborg/scripts/python/inclusion_proof_check.py matches this exact
+// error string on stderr to abort verification without falling back; keep it
+// stable and update both files together if it ever changes.
+var errPinnedRootMismatch = errors.New("pinned checkpoint root mismatch")
 
 // See https://developers.google.com/android/binary_transparency/pixel_tech_details#log_implementation.
 //
@@ -123,6 +143,11 @@ Flags:
 	}
 }
 
+type pinnedRoot struct {
+	size       uint64
+	hashBase64 string
+}
+
 type logTarget struct {
 	name                string
 	baseURL             string
@@ -131,6 +156,24 @@ type logTarget struct {
 	tileHeight          int
 	isTessera           bool
 	binaryInfoFilenames []string
+	pinnedRoot          *pinnedRoot
+}
+
+func checkPinnedRoot(target logTarget, root checkpoint.Root) error {
+	if target.pinnedRoot == nil {
+		return nil
+	}
+	gotHash := base64.StdEncoding.EncodeToString(root.Hash)
+	if root.Size != target.pinnedRoot.size || gotHash != target.pinnedRoot.hashBase64 {
+		return fmt.Errorf(
+			"%w for %s: got size=%d hash=%s, want size=%d hash=%s",
+			errPinnedRootMismatch,
+			target.name,
+			root.Size, gotHash,
+			target.pinnedRoot.size, target.pinnedRoot.hashBase64,
+		)
+	}
+	return nil
 }
 
 func resolveTargets(logType string) ([]logTarget, error) {
@@ -153,7 +196,7 @@ func resolveTargets(logType string) ([]logTarget, error) {
 			binaryInfoFilenames: []string{ImageInfoFilename},
 		})
 	case "google_1p_code":
-		// Shard 2026/01: Latest sharded log
+		// Shard 2026/01: Archived sharded log
 		v202601, err := checkpoint.NewVerifier(googleSystemAppLogPubKey, KeyNameForVerifierG1PJWT202601)
 		if err != nil {
 			return nil, fmt.Errorf("error creating verifier for 2026/01 google_1p_code log: %w", err)
@@ -166,6 +209,10 @@ func resolveTargets(logType string) ([]logTarget, error) {
 			tileHeight:          8,
 			isTessera:           false,
 			binaryInfoFilenames: []string{PackageInfoFilename},
+			pinnedRoot: &pinnedRoot{
+				size:       PinnedTreeSizeG1PJWT202601,
+				hashBase64: PinnedRootHashG1PJWT202601,
+			},
 		})
 
 		// Legacy log continuation fallback
@@ -181,6 +228,10 @@ func resolveTargets(logType string) ([]logTarget, error) {
 			tileHeight:          1,
 			isTessera:           false,
 			binaryInfoFilenames: []string{PackageInfoFilename},
+			pinnedRoot: &pinnedRoot{
+				size:       PinnedTreeSizeG1PJWT,
+				hashBase64: PinnedRootHashG1PJWT,
+			},
 		})
 	case "google_1p_apk":
 		// Shard 2026/02: Tessera log
@@ -210,6 +261,10 @@ func resolveTargets(logType string) ([]logTarget, error) {
 			tileHeight:          8,
 			isTessera:           false,
 			binaryInfoFilenames: []string{PackageInfo2Filename, PackageInfoFilename},
+			pinnedRoot: &pinnedRoot{
+				size:       PinnedTreeSizeG1PAPK202601,
+				hashBase64: PinnedRootHashG1PAPK202601,
+			},
 		})
 	case "mainline_module":
 		// Shard 2026/02: Tessera log
@@ -239,6 +294,10 @@ func resolveTargets(logType string) ([]logTarget, error) {
 			tileHeight:          8,
 			isTessera:           false,
 			binaryInfoFilenames: []string{ModuleInfoFilename},
+			pinnedRoot: &pinnedRoot{
+				size:       PinnedTreeSizeMainlineModule202601,
+				hashBase64: PinnedRootHashMainlineModule202601,
+			},
 		})
 	default:
 		return nil, fmt.Errorf("unsupported log type %q", logType)
@@ -252,6 +311,9 @@ func runFetchEntries(ctx context.Context, targets []logTarget, concurrency int) 
 		root, err := checkpoint.FromURLWithPathContext(ctx, target.baseURL, target.checkpointPath, target.verifier)
 		if err != nil {
 			return fmt.Errorf("failed to read checkpoint for %s: %w", target.name, err)
+		}
+		if err := checkPinnedRoot(target, root); err != nil {
+			return err
 		}
 
 		treeSize := int64(root.Size)
@@ -326,7 +388,7 @@ func main() {
 
 	var result payloadResult
 	if err := verifyPayloads(ctx, targets, [][]byte{payloadBytes}, func(r payloadResult) { result = r }); err != nil {
-		slog.Error("FAILURE: verification interrupted", "error", err)
+		logVerifyError(err)
 		os.Exit(1)
 	}
 	switch {
@@ -383,14 +445,23 @@ func readPayloads(r io.Reader) ([][]byte, error) {
 	}
 }
 
+func logVerifyError(err error) {
+	if errors.Is(err, errPinnedRootMismatch) {
+		slog.Error("FAILURE: archived log checkpoint does not match pinned root", "error", err)
+	} else {
+		slog.Error("FAILURE: verification interrupted", "error", err)
+	}
+}
+
 // runBatch verifies every payload in the JSON Lines file at path and writes
 // one payloadResult per payload to out. Results are written as soon as they
 // are known, so they are not necessarily in input order.
 //
 // Returns the process exit code: 0 once every result has been written,
 // whether or not the payloads were verified; 1 if the input cannot be read,
-// the results cannot be written, or ctx is cancelled first (in which case
-// some payloads have no result).
+// the results cannot be written, ctx is cancelled first, or an archived log's
+// checkpoint does not match its pinned root (in which case some payloads have
+// no result).
 func runBatch(ctx context.Context, targets []logTarget, path string, out io.Writer) int {
 	f, err := os.Open(path)
 	if err != nil {
@@ -416,7 +487,7 @@ func runBatch(ctx context.Context, targets []logTarget, path string, out io.Writ
 		}
 	})
 	if err != nil {
-		slog.Error("FAILURE: verification interrupted", "error", err)
+		logVerifyError(err)
 		return 1
 	}
 	if writeErr != nil {
@@ -436,6 +507,18 @@ func runBatch(ctx context.Context, targets []logTarget, path string, out io.Writ
 //
 // If ctx is cancelled, verifyPayloads returns ctx.Err() without calling emit
 // for payloads it has not finished, rather than reporting them as not found.
+//
+// For a target with a pinned root (archived shard):
+//   - If fetching or verifying the live checkpoint fails (and ctx is not
+//     cancelled), verifyPayloads warns and falls back to the pinned root so
+//     proofs continue against the pinned trust anchor.
+//   - If the fetched checkpoint is valid but does not match the pinned tree
+//     size and root hash, verifyPayloads returns an error wrapping
+//     errPinnedRootMismatch immediately without consulting that target's
+//     entries or emitting the remaining pending payloads as not found.
+//
+// For an unpinned target, checkpoint read errors warn and continue to the next
+// target.
 func verifyPayloads(ctx context.Context, targets []logTarget, payloads [][]byte, emit func(payloadResult)) error {
 	pending := make(map[int]bool, len(payloads))
 	for i := range payloads {
@@ -452,8 +535,21 @@ func verifyPayloads(ctx context.Context, targets []logTarget, payloads [][]byte,
 		slog.Info("Checking log", "log", target.name, "url", target.baseURL, "payloads", len(pending))
 		root, err := checkpoint.FromURLWithPathContext(ctx, target.baseURL, target.checkpointPath, target.verifier)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			slog.Warn("Failed to read checkpoint", "log", target.name, "error", err)
-			continue
+			if target.pinnedRoot == nil {
+				continue
+			}
+			hash, err := base64.StdEncoding.DecodeString(target.pinnedRoot.hashBase64)
+			if err != nil {
+				return fmt.Errorf("invalid pinned root for %s: %w", target.name, err)
+			}
+			slog.Info("Using pinned root of archived log", "log", target.name)
+			root = checkpoint.Root{Size: target.pinnedRoot.size, Hash: hash}
+		} else if err := checkPinnedRoot(target, root); err != nil {
+			return err
 		}
 
 		logSize := int64(root.Size)
