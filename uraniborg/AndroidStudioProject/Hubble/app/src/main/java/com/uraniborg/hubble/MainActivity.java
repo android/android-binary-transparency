@@ -51,7 +51,7 @@ public class MainActivity extends AppCompatActivity {
   // result headers for provenance; independent of `uraniborg/VERSION` and `SCHEMA_VERSION`.
   // Keep at 2.x while SCHEMA_VERSION is 2.x unless ready to break older parsers that only read
   // `"version"`.
-  static final String VERSION = "2.3.0";
+  static final String VERSION = "2.3.1";
 
   // Format/contract version of the 8 Hubble result files, emitted as `"schemaVersion"`.
   // Bump MAJOR for breaking changes and MINOR for backwards-compatible additions; do NOT bump
