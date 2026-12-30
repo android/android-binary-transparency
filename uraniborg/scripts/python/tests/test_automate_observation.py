@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import sys
 import tarfile
+import types
 from unittest import mock
 import zlib
 import pytest
@@ -33,6 +34,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import automate_observation
 import inclusion_proof_check
+import syscall_wrapper
 
 
 def _make_mock_device(serial: str):
@@ -77,8 +79,46 @@ def test_parse_arguments_defaults_and_validation(
       "argv",
       ["automate_observation.py", "--perform_inclusion_proof_check"],
   )
-  with pytest.raises(SystemExit):
+  with pytest.raises(SystemExit) as excinfo:
     automate_observation.parse_arguments()
+  assert excinfo.value.code == 2
+
+
+def test_parse_arguments_no_args_defaults(monkeypatch: pytest.MonkeyPatch):
+  """Verifies default values when no CLI arguments are provided."""
+  monkeypatch.setattr(sys, "argv", ["automate_observation.py"])
+  args = automate_observation.parse_arguments()
+  assert args.hubble is None
+  assert args.output == os.path.join(os.getcwd(), "results")
+  assert args.debug is None
+  assert args.pull_all_apks is None
+  assert args.perform_inclusion_proof_check is False
+  assert args.verifier_path is None
+
+
+def test_parse_arguments_hubble(monkeypatch: pytest.MonkeyPatch):
+  """Verifies parsing of the -H / --hubble argument."""
+  monkeypatch.setattr(
+      sys, "argv", ["automate_observation.py", "-H", "/path/to/hubble.apk"]
+  )
+  args = automate_observation.parse_arguments()
+  assert args.hubble == "/path/to/hubble.apk"
+
+
+def test_parse_arguments_output(monkeypatch: pytest.MonkeyPatch):
+  """Verifies parsing of the -o / --output argument."""
+  monkeypatch.setattr(
+      sys, "argv", ["automate_observation.py", "-o", "/custom/results"]
+  )
+  args = automate_observation.parse_arguments()
+  assert args.output == "/custom/results"
+
+
+def test_parse_arguments_debug(monkeypatch: pytest.MonkeyPatch):
+  """Verifies parsing of the -D / --debug argument."""
+  monkeypatch.setattr(sys, "argv", ["automate_observation.py", "-D"])
+  args = automate_observation.parse_arguments()
+  assert args.debug == 1
 
 
 @mock.patch("automate_observation.os.path.isfile", return_value=True)
@@ -2175,6 +2215,167 @@ def test_main_duplicate_serial_failure_is_not_hidden_by_later_success(
 
   assert exc_info.value.code == 1
   assert m["processed"] == ["DUP", "DUP"]
+
+
+def test_adb_push_hubble_stops_on_first_success():
+  """Stops pushing once the first target location succeeds cleanly."""
+  # TODO(follow-up): Add tests for substring "error"/"fail" output lines once
+  # adb_push_hubble checks line substrings (case-insensitively) instead of exact
+  # list-element membership on get_result() and resets try_another per target.
+  mock_adb = mock.Mock()
+  mock_adb.push.return_value = True
+  mock_adb.get_result.return_value = ["1 file pushed."]
+
+  automate_observation.adb_push_hubble(mock_adb, "hubble.apk")
+
+  mock_adb.push.assert_called_once_with(
+      os.path.abspath("hubble.apk"), "/storage/sdcard0/Download/"
+  )
+
+
+def test_adb_push_hubble_falls_back_when_first_push_fails():
+  """Tries /sdcard/Download/ when the first adb.push() call returns False."""
+  mock_adb = mock.Mock()
+  mock_adb.push.side_effect = [False, True]
+  mock_adb.get_result.return_value = ["1 file pushed."]
+
+  automate_observation.adb_push_hubble(mock_adb, "hubble.apk")
+
+  expected_apk = os.path.abspath("hubble.apk")
+  assert mock_adb.push.call_args_list == [
+      mock.call(expected_apk, "/storage/sdcard0/Download/"),
+      mock.call(expected_apk, "/sdcard/Download/"),
+  ]
+
+
+@pytest.mark.parametrize("am_result", [True, False])
+def test_launch_hubble_calls_am_start(am_result: bool):
+  """Forwards Hubble's package and MainActivity to AdbWrapper.am_start()."""
+  # TODO(follow-up): Add a real-AdbWrapper failure check for launch_hubble() in
+  # _observe_device() (and for install_hubble() preserving adb stderr) once
+  # AdbWrapper exposes error_message; currently _observe_device() raises
+  # AttributeError and install_hubble() falls back to "adb install failed".
+  mock_adb = mock.Mock()
+  mock_adb.am_start.return_value = am_result
+
+  assert automate_observation.launch_hubble(mock_adb) is am_result
+  mock_adb.am_start.assert_called_once_with(
+      action_name=None,
+      extra_string=None,
+      package_name="com.uraniborg.hubble",
+      component_name="com.uraniborg.hubble.MainActivity",
+  )
+
+
+def test_install_and_launch_hubble_with_real_adb_wrapper_success(
+    tmp_path: Path,
+):
+  """Exercises install_hubble() and launch_hubble() with a real AdbWrapper."""
+  apk_file = tmp_path / "hubble.apk"
+  apk_file.write_text("dummy apk")
+  logger = mock.Mock()
+  adb = syscall_wrapper.AdbWrapper("SER123", logger)
+  args = argparse.Namespace(hubble=str(apk_file))
+
+  def make_ok_proc(*_args, **_kwargs):
+    proc = mock.Mock()
+    proc.poll.return_value = 0
+    proc.stdout.readline.side_effect = [b"Success\n", b""]
+    return proc
+
+  with mock.patch(
+      "syscall_wrapper.subprocess.Popen", side_effect=make_ok_proc
+  ) as popen:
+    assert automate_observation.install_hubble(adb, args, logger) is True
+    assert automate_observation.launch_hubble(adb) is True
+
+  assert popen.call_args_list[0].args[0] == [
+      "adb", "-s", "SER123", "install", str(apk_file)
+  ]
+  assert popen.call_args_list[1].args[0] == [
+      "adb",
+      "-s",
+      "SER123",
+      "shell",
+      "am",
+      "start",
+      "-n",
+      "com.uraniborg.hubble/com.uraniborg.hubble.MainActivity",
+  ]
+
+
+def test_terminate_logcat_and_wait_for_results():
+  """Matches Hubble's completion log line and forwards patterns to logcat_find."""
+  logger = mock.Mock()
+  assert automate_observation.terminate_logcat("unrelated line", logger) is None
+  assert (
+      automate_observation.terminate_logcat(
+          "HUBBLE: Results are available at: /sdcard/hubble/out", logger
+      )
+      == "/sdcard/hubble/out"
+  )
+
+  mock_adb = mock.Mock()
+  mock_adb.logcat_find.return_value = "/sdcard/hubble/out"
+  assert automate_observation.wait_for_results(mock_adb, logger) == (
+      "/sdcard/hubble/out"
+  )
+  mock_adb.logcat_find.assert_called_once_with(
+      ["HUBBLE:W", "*:S"], automate_observation.terminate_logcat
+  )
+
+
+def test_verify_hubble_resolves_symlink_and_checks_extension(tmp_path: Path):
+  """Resolves symlinks and accepts only paths ending with .apk."""
+  logger = mock.Mock()
+  apk_file = tmp_path / "app-debug.apk"
+  apk_file.write_text("apk")
+  link_path = tmp_path / "latest"
+  link_path.symlink_to(apk_file)
+
+  args = argparse.Namespace(hubble=str(link_path))
+  assert automate_observation.verify_hubble(args, logger) is True
+  assert args.hubble == os.path.realpath(str(apk_file))
+
+  bad_file = tmp_path / "not_an_apk.zip"
+  bad_file.write_text("zip")
+  bad_args = argparse.Namespace(hubble=str(bad_file))
+  assert automate_observation.verify_hubble(bad_args, logger) is False
+
+
+@pytest.mark.parametrize(
+    "platform_name,major,minor,expected",
+    [
+        ("linux", 3, 9, True),
+        ("darwin", 3, 12, True),
+        ("win32", 3, 12, False),
+        ("linux", 3, 8, False),
+    ],
+)
+def test_supported_platform(
+    monkeypatch: pytest.MonkeyPatch,
+    platform_name: str,
+    major: int,
+    minor: int,
+    expected: bool,
+):
+  """Allows Linux and macOS on Python 3.9+ and rejects older or other OSes."""
+  monkeypatch.setattr(sys, "platform", platform_name)
+  monkeypatch.setattr(
+      sys, "version_info", types.SimpleNamespace(major=major, minor=minor)
+  )
+  assert automate_observation.supported_platform(mock.Mock()) is expected
+
+
+@pytest.mark.parametrize("return_code,expected", [(0, True), (1, False)])
+def test_adb_installed(return_code: int, expected: bool):
+  """Checks `which adb` return code via SyscallWrapper."""
+  sw = mock.Mock()
+  sw.return_code = return_code
+  sw.result_final = ["/usr/bin/adb"] if return_code == 0 else []
+
+  with mock.patch("automate_observation.SyscallWrapper", return_value=sw):
+    assert automate_observation.adb_installed(mock.Mock()) is expected
 
 
 if __name__ == "__main__":
