@@ -774,14 +774,13 @@ def adb_push_hubble(adb_wrapper: syscall_wrapper.AdbWrapper,
       "/sdcard/Download/"
   ]
 
-  try_another = False
   for location in target_locations:
     if not adb_wrapper.push(hubble_abs_path, location):
       continue
-    line = adb_wrapper.get_result()
-    if line:
-      if "error" in line or "fail" in line:
-        try_another = True
+    output = adb_wrapper.get_result() or []
+    try_another = any(
+        "error" in line.lower() or "fail" in line.lower() for line in output
+    )
     if not try_another:
       break
 
@@ -835,11 +834,15 @@ def remove_previous_installation(adb_wrapper):
 
 
 def launch_hubble(adb_wrapper):
-  return adb_wrapper.am_start(action_name=None,
+  if not adb_wrapper.am_start(action_name=None,
                               extra_string=None,
                               package_name=HUBBLE_PACKAGE_NAME,
                               component_name="{0}.MainActivity".format(
-                                  HUBBLE_PACKAGE_NAME))
+                                  HUBBLE_PACKAGE_NAME)):
+    if not getattr(adb_wrapper, "error_message", None):
+      adb_wrapper.error_message = "adb am start failed"
+    return False
+  return True
 
 
 def terminate_logcat(buffer, logger):

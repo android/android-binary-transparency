@@ -16,37 +16,9 @@
 
 """Unit tests for syscall_wrapper.py.
 
-Known follow-up bugs intentionally NOT triggered by these tests (tracked for a
-separate bug-fix change; keep these cases passing until those fixes land):
-
-- SyscallWrapper.call_returnable_command: stderr=subprocess.PIPE is only read
-  after stdout closes on non-zero exit (can deadlock if a child fills the stderr
-  pipe buffer); KeyboardInterrupt also leaves the child running and gets its
-  error_message overwritten by error_final; stripping readline() before checking
-  `if not line:` causes a blank line in stderr to truncate remaining stderr
-  lines (and a blank line in stdout to truncate remaining stdout lines once the
-  child has exited).
-- SyscallWrapper.call_returnable_command_ignore_output: busy-waits with
-  `while cmd_pid.poll() is None: pass` instead of calling cmd_pid.wait().
-- SyscallWrapper.call_non_returnable_command: checking poll() before readline()
-  can skip a buffered final line when the child exits; kill() is not followed by
-  wait(); non-KeyboardInterrupt BaseExceptions (e.g., termination.Terminated) do
-  not kill the child process.
-- AdbWrapper.__init__: self.syscall_wrapper is only initialized when a logger is
-  passed; omitting logger (the default None) leaves it unset and breaks method
-  calls with AttributeError.
-- AdbWrapper.error_message: AdbWrapper does not expose error_message (it lives
-  on syscall_wrapper.error_message), causing callers that read it directly
-  (such as automate_observation._observe_device on launch_hubble failure) to
-  raise AttributeError, and causing install_hubble to drop adb stderr.
-- AdbWrapper.set_up_default_logger: docstring states ERROR while code sets
-  WARNING, and each call appends a duplicate StreamHandler.
-- AdbWrapper.devices: unconditionally slices result_final[1:] (parses daemon
-  startup banners as devices), checks `"unauthorized" in line` as a substring
-  rather than checking the state column, and does not distinguish offline,
-  recovery, or no permissions states.
-- AdbWrapper.logcat_find: raises IndexError when logcat exits without a match
-  (error_occured is False and result_final is empty).
+Note: AdbWrapper.devices() intentionally leaves DeviceInfo's schema unchanged
+and does not yet classify offline, recovery, or no permissions states
+separately from ready devices.
 """
 
 import logging
@@ -61,6 +33,7 @@ import pytest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import syscall_wrapper
+import termination
 
 
 @pytest.fixture
@@ -68,11 +41,26 @@ def logger() -> logging.Logger:
   return mock.Mock(spec=logging.Logger)
 
 
+def _make_cm_proc(
+    returncode: int = 0,
+    stdout: bytes = b"",
+    stderr: bytes = b"",
+) -> mock.Mock:
+  """Creates a context-manager subprocess.Popen mock."""
+  proc = mock.MagicMock()
+  proc.__enter__.return_value = proc
+  proc.__exit__.return_value = False
+  proc.returncode = returncode
+  proc.communicate.return_value = (stdout, stderr)
+  return proc
+
+
 def _mock_adb_with_sw(
     logger: logging.Logger,
     *,
     error_occured: bool = False,
     result_final: Optional[list[str]] = None,
+    error_final: Optional[list[str]] = None,
     error_message: str = "",
 ) -> tuple[syscall_wrapper.AdbWrapper, mock.Mock]:
   """Creates an AdbWrapper whose syscall_wrapper is replaced with a mock."""
@@ -80,6 +68,7 @@ def _mock_adb_with_sw(
   sw = mock.Mock(spec=syscall_wrapper.SyscallWrapper)
   sw.error_occured = error_occured
   sw.result_final = [] if result_final is None else list(result_final)
+  sw.error_final = [] if error_final is None else list(error_final)
   sw.error_message = error_message
   adb.syscall_wrapper = sw
   return adb, sw
@@ -89,15 +78,17 @@ def _mock_adb_with_sw(
 
 
 def test_call_returnable_command_success_and_reset(logger: logging.Logger):
-  """Captures stripped stdout lines and resets state between calls."""
+  """Captures stripped non-empty stdout lines and resets state between calls."""
   sw = syscall_wrapper.SyscallWrapper(logger)
-  cmd1 = [sys.executable, "-c", "print('  alpha  '); print('beta')"]
+  sw.error_final = ["stale"]
+  cmd1 = [sys.executable, "-c", "print('  alpha  '); print(''); print('beta')"]
   sw.call_returnable_command(cmd1)
 
   assert sw.last_command == cmd1
   assert sw.return_code == 0
   assert sw.error_occured is False
   assert sw.error_message == ""
+  assert sw.error_final == []
   assert sw.result_final == ["alpha", "beta"]
 
   cmd2 = [sys.executable, "-c", "print('only')"]
@@ -130,7 +121,7 @@ def test_call_returnable_command_nonzero_captures_stderr(
   sw.call_returnable_command([
       sys.executable,
       "-c",
-      "import sys; print('out'); sys.stderr.write('err1\\nerr2\\n');"
+      "import sys; print('out'); sys.stderr.write('err1\\n\\nerr2\\n');"
       " sys.exit(3)",
   ])
 
@@ -139,6 +130,23 @@ def test_call_returnable_command_nonzero_captures_stderr(
   assert sw.result_final == ["out"]
   assert sw.error_final == ["err1", "err2"]
   assert sw.error_message == "err1\nerr2"
+
+
+def test_call_returnable_command_keeps_stderr_on_zero_exit(
+    logger: logging.Logger,
+):
+  """Preserves stderr lines in error_final even when the command exits 0."""
+  sw = syscall_wrapper.SyscallWrapper(logger)
+  sw.call_returnable_command([
+      sys.executable,
+      "-c",
+      "import sys; sys.stderr.write('warn1\\n\\nwarn2\\n')",
+  ])
+
+  assert sw.return_code == 0
+  assert sw.error_occured is False
+  assert sw.error_message == ""
+  assert sw.error_final == ["warn1", "warn2"]
 
 
 def test_call_returnable_command_replaces_invalid_utf8(logger: logging.Logger):
@@ -154,6 +162,61 @@ def test_call_returnable_command_replaces_invalid_utf8(logger: logging.Logger):
   assert sw.error_occured is True
   assert sw.result_final == ["ok\ufffd"]
   assert sw.error_message == "bad\ufffd"
+
+
+def test_call_returnable_command_large_stderr_does_not_deadlock(
+    logger: logging.Logger,
+):
+  """Drains stdout and stderr concurrently even past typical OS pipe buffers."""
+  sw = syscall_wrapper.SyscallWrapper(logger)
+  sw.call_returnable_command([
+      sys.executable,
+      "-c",
+      "import sys;"
+      " sys.stderr.buffer.write(b'e' * 262144 + b'\\n');"
+      " sys.stdout.buffer.write(b'o' * 262144 + b'\\n');"
+      " sys.exit(2)",
+  ])
+
+  assert sw.return_code == 2
+  assert sw.error_occured is True
+  assert sw.result_final == ["o" * 262144]
+  assert sw.error_message == "e" * 262144
+
+
+def test_call_returnable_command_keyboard_interrupt_kills_child(
+    logger: logging.Logger,
+):
+  """Kills and reaps the child and preserves the interrupt error message."""
+  sw = syscall_wrapper.SyscallWrapper(logger)
+  proc = _make_cm_proc(returncode=-9)
+  proc.communicate.side_effect = KeyboardInterrupt
+
+  with mock.patch("syscall_wrapper.subprocess.Popen", return_value=proc):
+    sw.call_returnable_command(["sleep", "60"])
+
+  proc.kill.assert_called_once_with()
+  proc.wait.assert_called_once_with()
+  assert sw.return_code == -9
+  assert sw.error_occured is True
+  assert sw.error_final == []
+  assert sw.error_message == "Terminated by keyboard interrupt."
+
+
+def test_call_returnable_command_base_exception_kills_and_reraises(
+    logger: logging.Logger,
+):
+  """Kills and reaps the child before re-raising non-KeyboardInterrupt exits."""
+  sw = syscall_wrapper.SyscallWrapper(logger)
+  proc = _make_cm_proc()
+  proc.communicate.side_effect = termination.Terminated()
+
+  with mock.patch("syscall_wrapper.subprocess.Popen", return_value=proc):
+    with pytest.raises(termination.Terminated):
+      sw.call_returnable_command(["sleep", "60"])
+
+  proc.kill.assert_called_once_with()
+  proc.wait.assert_called_once_with()
 
 
 def test_call_returnable_command_ignore_output_waits_for_exit(
@@ -179,10 +242,9 @@ def test_call_returnable_command_ignore_output_waits_for_exit(
 
 
 def test_call_non_returnable_command_stops_on_match(logger: logging.Logger):
-  """Stops and kills the child process once terminate returns a truthy value."""
+  """Stops, kills, and reaps the child once terminate returns a truthy value."""
   sw = syscall_wrapper.SyscallWrapper(logger)
-  proc = mock.Mock()
-  proc.poll.return_value = None
+  proc = _make_cm_proc()
   proc.stdout.readline.side_effect = [
       b"ignore\n",
       b"   \n",
@@ -199,15 +261,56 @@ def test_call_non_returnable_command_stops_on_match(logger: logging.Logger):
   assert sw.intermediate_result == ["ignore", "MATCH /data/out"]
   assert sw.result_final == ["/data/out"]
   proc.kill.assert_called_once_with()
+  proc.wait.assert_called_once_with()
+
+
+def test_call_non_returnable_command_reads_buffered_line_after_exit(
+    logger: logging.Logger,
+):
+  """Drains buffered stdout lines even when poll() reports the child exited."""
+  sw = syscall_wrapper.SyscallWrapper(logger)
+  proc = _make_cm_proc(returncode=0)
+  proc.poll.return_value = 0
+  proc.stdout.readline.side_effect = [
+      b"ignore\n",
+      b"MATCH /data/final\n",
+      b"",
+  ]
+
+  with mock.patch("syscall_wrapper.subprocess.Popen", return_value=proc):
+    sw.call_non_returnable_command(
+        ["adb", "logcat"],
+        lambda line, _log: line.split()[-1]
+        if line.startswith("MATCH ")
+        else None,
+    )
+
+  assert sw.error_occured is False
+  assert sw.intermediate_result == ["ignore", "MATCH /data/final"]
+  assert sw.result_final == ["/data/final"]
+  proc.kill.assert_called_once_with()
+  proc.wait.assert_called_once_with()
+
+
+def test_call_non_returnable_command_eof_without_match(logger: logging.Logger):
+  """Returns cleanly with empty result_final when stdout reaches EOF."""
+  sw = syscall_wrapper.SyscallWrapper(logger)
+  sw.call_non_returnable_command(
+      [sys.executable, "-c", "print('nope')"],
+      lambda _l, _log: None,
+  )
+
+  assert sw.error_occured is False
+  assert sw.intermediate_result == ["nope"]
+  assert sw.result_final == []
 
 
 def test_call_non_returnable_command_keyboard_interrupt(
     logger: logging.Logger,
 ):
-  """Marks the command interrupted and kills the child on KeyboardInterrupt."""
+  """Marks the command interrupted and reaps the child on KeyboardInterrupt."""
   sw = syscall_wrapper.SyscallWrapper(logger)
-  proc = mock.Mock()
-  proc.poll.return_value = None
+  proc = _make_cm_proc()
   proc.stdout.readline.side_effect = KeyboardInterrupt
 
   with mock.patch("syscall_wrapper.subprocess.Popen", return_value=proc):
@@ -216,6 +319,23 @@ def test_call_non_returnable_command_keyboard_interrupt(
   assert sw.error_occured is True
   assert sw.error_message == "Execution interrupted by keyboard."
   proc.kill.assert_called_once_with()
+  proc.wait.assert_called_once_with()
+
+
+def test_call_non_returnable_command_base_exception_kills_and_reraises(
+    logger: logging.Logger,
+):
+  """Kills and reaps the child before re-raising non-KeyboardInterrupt exits."""
+  sw = syscall_wrapper.SyscallWrapper(logger)
+  proc = _make_cm_proc()
+  proc.stdout.readline.side_effect = termination.Terminated()
+
+  with mock.patch("syscall_wrapper.subprocess.Popen", return_value=proc):
+    with pytest.raises(termination.Terminated):
+      sw.call_non_returnable_command(["adb", "logcat"], lambda _l, _log: None)
+
+  proc.kill.assert_called_once_with()
+  proc.wait.assert_called_once_with()
 
 
 # --- AdbWrapper ---------------------------------------------------------------
@@ -223,9 +343,6 @@ def test_call_non_returnable_command_keyboard_interrupt(
 
 def test_adb_wrapper_init_and_get_result(logger: logging.Logger):
   """Initializes serial-scoped command prefixes and exposes syscall results."""
-  # TODO(follow-up): Also test AdbWrapper("SER123") with logger=None once
-  # self.syscall_wrapper is initialized outside the `else:` branch, and test
-  # AdbWrapper.error_message once it is exposed.
   adb = syscall_wrapper.AdbWrapper("SER123", logger)
 
   assert adb.device_serial_number == "SER123"
@@ -234,6 +351,44 @@ def test_adb_wrapper_init_and_get_result(logger: logging.Logger):
 
   adb.syscall_wrapper.result_final = ["line1", "line2"]
   assert adb.get_result() == ["line1", "line2"]
+
+
+def test_adb_wrapper_default_logger_initializes_syscall_wrapper():
+  """Initializes syscall_wrapper when logger is omitted and avoids duplicates."""
+  mod_logger = logging.getLogger("syscall_wrapper")
+  orig_handlers = list(mod_logger.handlers)
+  orig_level = mod_logger.level
+  mod_logger.handlers.clear()
+  try:
+    adb1 = syscall_wrapper.AdbWrapper("SER123")
+    adb2 = syscall_wrapper.AdbWrapper("SER456")
+
+    assert isinstance(adb1.syscall_wrapper, syscall_wrapper.SyscallWrapper)
+    assert isinstance(adb2.syscall_wrapper, syscall_wrapper.SyscallWrapper)
+    assert adb1.get_result() == []
+    assert adb1.error_message == ""
+    assert mod_logger.level == logging.WARNING
+    assert len(mod_logger.handlers) == 1
+  finally:
+    mod_logger.handlers[:] = orig_handlers
+    mod_logger.setLevel(orig_level)
+
+
+def test_adb_wrapper_error_message_delegates_to_syscall_wrapper(
+    logger: logging.Logger,
+):
+  """Reads, writes, and resets error_message through syscall_wrapper."""
+  adb = syscall_wrapper.AdbWrapper("SER123", logger)
+  assert adb.error_message == ""
+
+  adb.syscall_wrapper.error_message = "device offline"
+  assert adb.error_message == "device offline"
+
+  adb.error_message = "custom failure"
+  assert adb.syscall_wrapper.error_message == "custom failure"
+
+  adb.syscall_wrapper.reset()
+  assert adb.error_message == ""
 
 
 @pytest.mark.parametrize("error_occured,expected", [(False, True), (True, False)])
@@ -253,9 +408,6 @@ def test_start_server(
 
 def test_devices_parses_ready_and_unauthorized(logger: logging.Logger):
   """Parses device metadata and unauthorized entries from `adb devices -l`."""
-  # TODO(follow-up): Add tests for daemon-startup banner lines, substring
-  # "unauthorized" in non-state columns, and offline/recovery/no permissions
-  # states once AdbWrapper.devices() handles them.
   sw = mock.Mock()
   sw.error_occured = False
   sw.result_final = [
@@ -295,6 +447,35 @@ def test_devices_empty_and_error(logger: logging.Logger):
   err_sw.error_final = ["adb failed"]
   with mock.patch("syscall_wrapper.SyscallWrapper", return_value=err_sw):
     assert syscall_wrapper.AdbWrapper.devices(logger) is None
+
+
+def test_devices_skips_daemon_banner_and_checks_state_column(
+    logger: logging.Logger,
+):
+  """Skips lines before the header, short lines, and non-state substrings."""
+  sw = mock.Mock()
+  sw.error_occured = False
+  sw.result_final = [
+      "* daemon not running; starting now at tcp:5037",
+      "* daemon started successfully",
+      "List of devices attached",
+      "MALFORMED_SINGLE_TOKEN",
+      "SER1 device model:unauthorized_edition product:test",
+      "SER2 unauthorized usb:1-2",
+  ]
+  with mock.patch("syscall_wrapper.SyscallWrapper", return_value=sw):
+    devices = syscall_wrapper.AdbWrapper.devices(logger)
+
+  assert [(d.serial_number, d.unauthorized) for d in devices] == [
+      ("SER1", False),
+      ("SER2", True),
+  ]
+
+  no_header_sw = mock.Mock()
+  no_header_sw.error_occured = False
+  no_header_sw.result_final = ["* daemon started successfully"]
+  with mock.patch("syscall_wrapper.SyscallWrapper", return_value=no_header_sw):
+    assert syscall_wrapper.AdbWrapper.devices(logger) == []
 
 
 @pytest.mark.parametrize(
@@ -343,6 +524,36 @@ def test_am_start_returns_false_on_error(logger: logging.Logger):
   assert adb.am_start("com.pkg", "com.pkg.Main") is False
 
 
+def test_am_start_checks_stderr_on_zero_exit(logger: logging.Logger):
+  """Fails on exit-0 stderr lines starting with Error, ignoring warnings."""
+  err_adb, err_sw = _mock_adb_with_sw(
+      logger,
+      error_occured=False,
+      error_final=[
+          "Error type 3",
+          "Error: Activity class {com.pkg/com.pkg.Main} does not exist.",
+      ],
+  )
+  assert err_adb.am_start("com.pkg", "com.pkg.Main") is False
+  assert err_sw.error_occured is True
+  assert err_adb.error_message == (
+      "Error type 3\n"
+      "Error: Activity class {com.pkg/com.pkg.Main} does not exist."
+  )
+
+  warn_adb, warn_sw = _mock_adb_with_sw(
+      logger,
+      error_occured=False,
+      error_final=[
+          "Warning: Activity not started, its current task has been brought"
+          " to the front",
+      ],
+  )
+  assert warn_adb.am_start("com.pkg", "com.pkg.Main") is True
+  assert warn_sw.error_occured is False
+  assert warn_adb.error_message == ""
+
+
 def test_logcat_clear(logger: logging.Logger):
   """Clears logcat using call_returnable_command_ignore_output."""
   adb, sw = _mock_adb_with_sw(logger)
@@ -374,11 +585,15 @@ def test_logcat_find_returns_first_result(
 
 def test_logcat_find_returns_none_on_error(logger: logging.Logger):
   """Returns None when call_non_returnable_command reports an error."""
-  # TODO(follow-up): Also test empty result_final with error_occured=False once
-  # logcat_find guards against IndexError.
   adb, _ = _mock_adb_with_sw(
       logger, error_occured=True, error_message="interrupted"
   )
+  assert adb.logcat_find(["HUBBLE:W"], lambda _l, _log: None) is None
+
+
+def test_logcat_find_returns_none_on_empty_exit(logger: logging.Logger):
+  """Returns None instead of IndexError when logcat exits without a match."""
+  adb, _ = _mock_adb_with_sw(logger, error_occured=False, result_final=[])
   assert adb.logcat_find(["HUBBLE:W"], lambda _l, _log: None) is None
 
 
