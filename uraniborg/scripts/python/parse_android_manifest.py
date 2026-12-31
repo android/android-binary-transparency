@@ -76,11 +76,11 @@ def set_up_logging(args):
   else:
     logger.setLevel(logging.INFO)
 
-  s_handler = logging.StreamHandler()
-  s_format = logging.Formatter("%(levelname)s:%(funcName)s(): %(message)s")
-  s_handler.setFormatter(s_format)
-
-  logger.addHandler(s_handler)
+  if not logger.handlers:
+    s_handler = logging.StreamHandler()
+    s_format = logging.Formatter("%(levelname)s:%(funcName)s(): %(message)s")
+    s_handler.setFormatter(s_format)
+    logger.addHandler(s_handler)
   return logger
 
 
@@ -121,8 +121,14 @@ def parse_permissions(logger, xml_root):
   for permission in permissions:
     permission_name = permission.get("{{{}}}name".format(NAMESPACE["android"]))
     logger.debug("permission_name: {}".format(permission_name))
-    prot_level = permission.get("{{{}}}protectionLevel".format(
-        NAMESPACE["android"]))
+    if not permission_name:
+      logger.warning("Skipping <permission> element missing android:name.")
+      continue
+    # Android defaults android:protectionLevel to "normal" when omitted.
+    prot_level = (
+        permission.get("{{{}}}protectionLevel".format(NAMESPACE["android"]))
+        or "normal"
+    )
     logger.debug("prot_level: {}".format(prot_level))
 
     if prot_level in result.keys():
@@ -139,31 +145,37 @@ def main():
   args = parse_arguments()
   logger = set_up_logging(args)
 
-  ofile = get_output_file(args, logger)
   xml_root = parse_xml(args, logger)
-
   permissions_dict = parse_permissions(logger, xml_root)
+
   exclusive_prot_level = set()
-  ofile.write("Permission Name,Protection Level\n")
-  total_permissions = 0
-  for prot_level in permissions_dict:
+  rows = []
+  for prot_level in sorted(permissions_dict):
+    perms = permissions_dict[prot_level]
     logger.info("There are %d permissions of level: %s",
-                len(permissions_dict[prot_level]), prot_level)
+                len(perms), prot_level)
     for pl in prot_level.split("|"):
       exclusive_prot_level.add(pl)
+    for perm in perms:
+      rows.append((perm, prot_level))
 
-    for perm in permissions_dict[prot_level]:
-      total_permissions += 1
+  rows.sort()
+  ofile = get_output_file(args, logger)
+  try:
+    ofile.write("Permission Name,Protection Level\n")
+    for perm, prot_level in rows:
       ofile.write("{},{}\n".format(perm, prot_level))
+  finally:
+    if ofile not in (sys.stdout, sys.stderr):
+      ofile.close()
 
   logger.info("There are %d exclusive protection levels in this release.",
               len(exclusive_prot_level))
-  for pl in exclusive_prot_level:
+  for pl in sorted(exclusive_prot_level):
     logger.info("Prot Level: %s", pl)
 
   logger.info("There are a total of %d permissions in this release.",
-              total_permissions)
-  ofile.close()
+              len(rows))
 
 if __name__ == "__main__":
   main()

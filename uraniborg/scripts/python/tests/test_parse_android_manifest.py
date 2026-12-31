@@ -14,26 +14,15 @@
 # limitations under the License.
 #
 
-"""Unit tests for parse_android_manifest.py.
-
-Known follow-up bugs intentionally NOT triggered by these tests (tracked for a
-separate bug-fix change; keep these cases passing until those fixes land):
-
-- main(): calls `prot_level.split("|")`, which raises AttributeError when a
-  `<permission>` element omits `android:protectionLevel`.
-- main(): calls `ofile.close()` unconditionally, closing `sys.stdout` or
-  `sys.stderr` when `-o` is `"stdout"` (the default) or `"stderr"`.
-- main(): emits rows from an unsorted dict of sets even though the CLI
-  description states the output is alphabetically sorted.
-- set_up_logging(): appends a new StreamHandler on every call without checking
-  `logger.handlers`.
-"""
+"""Unit tests for parse_android_manifest.py."""
 
 import argparse
+import io
 import logging
 import os
 from pathlib import Path
 import sys
+from typing import Optional
 from unittest import mock
 import xml.etree.ElementTree as ElementTree
 import pytest
@@ -117,6 +106,8 @@ def test_set_up_logging_levels(debug_val, expected_level: int):
     assert result is mod_logger
     assert result.level == expected_level
     assert len(result.handlers) == 1
+    parse_android_manifest.set_up_logging(argparse.Namespace(debug=debug_val))
+    assert len(result.handlers) == 1
   finally:
     mod_logger.handlers[:] = orig_handlers
     mod_logger.setLevel(orig_level)
@@ -185,20 +176,25 @@ def test_parse_permissions(logger: logging.Logger, tmp_path: Path):
   empty_root = ElementTree.fromstring("<manifest />")
   assert parse_android_manifest.parse_permissions(logger, empty_root) == {}
 
-
-def test_main_writes_csv_to_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-):
-  """Runs main() end-to-end writing CSV rows to an explicit output file."""
-  # TODO(follow-up): Add tests for omitted protectionLevel, -o stdout/stderr,
-  # and alphabetical output ordering once the corresponding bugs are fixed.
-  manifest = _sample_manifest(tmp_path)
-  out_path = tmp_path / "out.csv"
-  monkeypatch.setattr(
-      sys,
-      "argv",
-      ["parse_android_manifest.py", "-i", str(manifest), "-o", str(out_path)],
+  omitted_root = ElementTree.fromstring(
+      '<manifest xmlns:android="http://schemas.android.com/apk/res/android">'
+      '  <permission android:name="com.example.OMITTED" />'
+      '  <permission android:name="com.example.EMPTY"'
+      '   android:protectionLevel="" />'
+      '  <permission android:protectionLevel="normal" />'
+      '  <permission android:name="" android:protectionLevel="normal" />'
+      "</manifest>"
   )
+  logger.warning.reset_mock()
+  assert parse_android_manifest.parse_permissions(logger, omitted_root) == {
+      "normal": {"com.example.OMITTED", "com.example.EMPTY"},
+  }
+  assert logger.warning.call_count == 2
+
+
+def _run_main_isolated_logger(monkeypatch: pytest.MonkeyPatch, argv: list[str]):
+  """Runs parse_android_manifest.main() without leaking logger handlers."""
+  monkeypatch.setattr(sys, "argv", argv)
   mod_logger = logging.getLogger("parse_android_manifest")
   orig_handlers = list(mod_logger.handlers)
   orig_level = mod_logger.level
@@ -209,13 +205,104 @@ def test_main_writes_csv_to_file(
     mod_logger.handlers[:] = orig_handlers
     mod_logger.setLevel(orig_level)
 
-  lines = out_path.read_text(encoding="utf-8").splitlines()
-  assert lines[0] == "Permission Name,Protection Level"
-  assert set(lines[1:]) == {
+
+def test_main_writes_sorted_csv_and_defaults_protection_level(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+  """Writes alphabetically sorted rows and defaults omitted protectionLevel."""
+  manifest = tmp_path / "AndroidManifest.xml"
+  manifest.write_text(
+      '<?xml version="1.0" encoding="utf-8"?>\n'
+      '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
+      '  <permission android:name="com.example.PERM_D" />\n'
+      '  <permission android:name="com.example.PERM_B"'
+      ' android:protectionLevel="signature|privileged" />\n'
+      '  <permission android:name="com.example.PERM_A"'
+      ' android:protectionLevel="normal" />\n'
+      '  <permission android:name="com.example.PERM_B"'
+      ' android:protectionLevel="signature|privileged" />\n'
+      '  <permission android:protectionLevel="normal" />\n'
+      "</manifest>\n",
+      encoding="utf-8",
+  )
+  out_path = tmp_path / "out.csv"
+  _run_main_isolated_logger(
+      monkeypatch,
+      ["parse_android_manifest.py", "-i", str(manifest), "-o", str(out_path)],
+  )
+
+  assert out_path.read_text(encoding="utf-8").splitlines() == [
+      "Permission Name,Protection Level",
+      "com.example.PERM_A,normal",
+      "com.example.PERM_B,signature|privileged",
+      "com.example.PERM_D,normal",
+  ]
+
+
+@pytest.mark.parametrize(
+    "output_arg,stream_name",
+    [
+        (None, "stdout"),
+        ("stdout", "stdout"),
+        ("stderr", "stderr"),
+    ],
+)
+def test_main_does_not_close_stdout_or_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    output_arg: Optional[str],
+    stream_name: str,
+):
+  """Writes to stdout or stderr without closing the stream."""
+  manifest = _sample_manifest(tmp_path)
+  buf = io.StringIO()
+  monkeypatch.setattr(sys, stream_name, buf)
+  argv = ["parse_android_manifest.py", "-i", str(manifest)]
+  if output_arg is not None:
+    argv.extend(["-o", output_arg])
+
+  _run_main_isolated_logger(monkeypatch, argv)
+
+  assert not buf.closed
+  lines = buf.getvalue().splitlines()
+  if stream_name == "stderr":
+    # StreamHandler also writes INFO log lines to sys.stderr.
+    lines = [line for line in lines if not line.startswith("INFO:")]
+  assert lines == [
+      "Permission Name,Protection Level",
       "com.example.PERM_A,normal",
       "com.example.PERM_B,signature|privileged",
       "com.example.PERM_C,signature|privileged",
-  }
+  ]
+
+
+@pytest.mark.parametrize(
+    "content,expected_exc",
+    [
+        (None, FileNotFoundError),
+        ("<manifest><unclosed>", ElementTree.ParseError),
+    ],
+)
+def test_main_preserves_existing_output_on_invalid_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    content: Optional[str],
+    expected_exc: type,
+):
+  """Leaves an existing output file untouched when manifest parsing fails."""
+  manifest = tmp_path / "AndroidManifest.xml"
+  if content is not None:
+    manifest.write_text(content, encoding="utf-8")
+  out_path = tmp_path / "out.csv"
+  out_path.write_text("existing data\n", encoding="utf-8")
+
+  with pytest.raises(expected_exc):
+    _run_main_isolated_logger(
+        monkeypatch,
+        ["parse_android_manifest.py", "-i", str(manifest), "-o", str(out_path)],
+    )
+
+  assert out_path.read_text(encoding="utf-8") == "existing data\n"
 
 
 if __name__ == "__main__":
