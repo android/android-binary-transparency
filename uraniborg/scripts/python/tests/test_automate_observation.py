@@ -2217,11 +2217,22 @@ def test_main_duplicate_serial_failure_is_not_hidden_by_later_success(
   assert m["processed"] == ["DUP", "DUP"]
 
 
+def _make_popen_mock(
+    returncode: int = 0,
+    stdout: bytes = b"",
+    stderr: bytes = b"",
+) -> mock.Mock:
+  """Creates a context-manager subprocess.Popen mock for SyscallWrapper."""
+  proc = mock.MagicMock()
+  proc.__enter__.return_value = proc
+  proc.__exit__.return_value = False
+  proc.returncode = returncode
+  proc.communicate.return_value = (stdout, stderr)
+  return proc
+
+
 def test_adb_push_hubble_stops_on_first_success():
   """Stops pushing once the first target location succeeds cleanly."""
-  # TODO(follow-up): Add tests for substring "error"/"fail" output lines once
-  # adb_push_hubble checks line substrings (case-insensitively) instead of exact
-  # list-element membership on get_result() and resets try_another per target.
   mock_adb = mock.Mock()
   mock_adb.push.return_value = True
   mock_adb.get_result.return_value = ["1 file pushed."]
@@ -2248,13 +2259,34 @@ def test_adb_push_hubble_falls_back_when_first_push_fails():
   ]
 
 
+@pytest.mark.parametrize(
+    "first_output",
+    [
+        ["adb: error: failed to copy"],
+        ["ERROR: permission denied"],
+        ["Transfer Failed"],
+    ],
+)
+def test_adb_push_hubble_falls_back_on_error_or_fail_substring(
+    first_output: list[str],
+):
+  """Falls back when output contains case-insensitive error or fail."""
+  mock_adb = mock.Mock()
+  mock_adb.push.return_value = True
+  mock_adb.get_result.side_effect = [first_output, ["1 file pushed."]]
+
+  automate_observation.adb_push_hubble(mock_adb, "hubble.apk")
+
+  expected_apk = os.path.abspath("hubble.apk")
+  assert mock_adb.push.call_args_list == [
+      mock.call(expected_apk, "/storage/sdcard0/Download/"),
+      mock.call(expected_apk, "/sdcard/Download/"),
+  ]
+
+
 @pytest.mark.parametrize("am_result", [True, False])
 def test_launch_hubble_calls_am_start(am_result: bool):
   """Forwards Hubble's package and MainActivity to AdbWrapper.am_start()."""
-  # TODO(follow-up): Add a real-AdbWrapper failure check for launch_hubble() in
-  # _observe_device() (and for install_hubble() preserving adb stderr) once
-  # AdbWrapper exposes error_message; currently _observe_device() raises
-  # AttributeError and install_hubble() falls back to "adb install failed".
   mock_adb = mock.Mock()
   mock_adb.am_start.return_value = am_result
 
@@ -2278,10 +2310,7 @@ def test_install_and_launch_hubble_with_real_adb_wrapper_success(
   args = argparse.Namespace(hubble=str(apk_file))
 
   def make_ok_proc(*_args, **_kwargs):
-    proc = mock.Mock()
-    proc.poll.return_value = 0
-    proc.stdout.readline.side_effect = [b"Success\n", b""]
-    return proc
+    return _make_popen_mock(returncode=0, stdout=b"Success\n")
 
   with mock.patch(
       "syscall_wrapper.subprocess.Popen", side_effect=make_ok_proc
@@ -2302,6 +2331,81 @@ def test_install_and_launch_hubble_with_real_adb_wrapper_success(
       "-n",
       "com.uraniborg.hubble/com.uraniborg.hubble.MainActivity",
   ]
+
+
+@pytest.mark.parametrize(
+    "stderr,expected_message",
+    [
+        (b"adb: error: device offline\n", "adb: error: device offline"),
+        (b"", "adb install failed"),
+    ],
+)
+def test_install_hubble_real_adb_wrapper_error_message(
+    tmp_path: Path, stderr: bytes, expected_message: str
+):
+  """Preserves adb stderr on install failure and falls back when empty."""
+  apk_file = tmp_path / "hubble.apk"
+  apk_file.write_text("dummy apk")
+  logger = mock.Mock()
+  adb = syscall_wrapper.AdbWrapper("SER123", logger)
+  args = argparse.Namespace(hubble=str(apk_file))
+
+  with mock.patch(
+      "syscall_wrapper.subprocess.Popen",
+      return_value=_make_popen_mock(returncode=1, stderr=stderr),
+  ):
+    assert automate_observation.install_hubble(adb, args, logger) is False
+
+  assert adb.error_message == expected_message
+
+
+@pytest.mark.parametrize(
+    "returncode,stderr,expected_detail",
+    [
+        # `am start` exits 0 when the activity is missing and prints to stderr.
+        (
+            0,
+            b"Error type 3\nError: Activity class does not exist.\n",
+            "Error type 3\nError: Activity class does not exist.",
+        ),
+        (1, b"adb: error: device offline\n", "adb: error: device offline"),
+        (1, b"", "adb am start failed"),
+    ],
+)
+def test_process_device_launch_failure_with_real_adb_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
+    returncode: int,
+    stderr: bytes,
+    expected_detail: str,
+):
+  """Reports launch_failed (not AttributeError) using a real AdbWrapper."""
+  _set_argv(monkeypatch)
+  args = automate_observation.parse_arguments()
+  device = _make_mock_device("SER123")
+
+  with mock.patch(
+      "automate_observation.is_hubble_installed", return_value=False
+  ), mock.patch(
+      "automate_observation.is_xiaomi_phone", return_value=False
+  ), mock.patch(
+      "automate_observation.install_hubble", return_value=True
+  ), mock.patch("automate_observation.clear_logcat"), mock.patch(
+      "syscall_wrapper.subprocess.Popen",
+      return_value=_make_popen_mock(returncode=returncode, stderr=stderr),
+  ):
+    result = automate_observation.process_device(
+        device,
+        args,
+        mock.Mock(),
+        automate_observation.EventEmitter(),
+        automate_observation.RunState(),
+    )
+
+  assert result.status == automate_observation.STATUS_FAILED
+  assert result.error == {
+      "reason": automate_observation.REASON_LAUNCH_FAILED,
+      "message": f"Failed to launch Hubble: {expected_detail}",
+  }
 
 
 def test_terminate_logcat_and_wait_for_results():

@@ -40,6 +40,7 @@ class SyscallWrapper:
     self.intermediate_result = []
     self.intermediate_error = []
     self.result_final = []
+    self.error_final = []
     self.return_code = 0
 
   def call_returnable_command_ignore_output(self, cmd):
@@ -55,9 +56,13 @@ class SyscallWrapper:
     logger.debug("cmd: {}".format(cmd))
     self.last_command = cmd
 
-    cmd_pid = subprocess.Popen(cmd)
-    while cmd_pid.poll() is None:
-      pass
+    with subprocess.Popen(cmd) as cmd_pid:
+      try:
+        cmd_pid.wait()
+      except BaseException:
+        cmd_pid.kill()
+        cmd_pid.wait()
+        raise
 
   def call_returnable_command(self, cmd, cwd=None):
     """Handles the type of calls that returns.
@@ -73,20 +78,43 @@ class SyscallWrapper:
     logger.debug("cmd: {}".format(cmd))
     self.last_command = cmd
 
-    cmd_pid = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
-    while True:
-      self.return_code = cmd_pid.poll()
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          cwd=cwd) as cmd_pid:
       try:
-        line = cmd_pid.stdout.readline().decode("utf-8", "replace").strip()
-        if line:
-          self.result_final.append(line)
+        # Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks.
+        # Note: communicate() waits for stderr to close too, so a command that
+        # spawns a background process keeping stderr open will block until that
+        # process closes stderr (adb start-server and Gradle daemons detach
+        # cleanly).
+        stdout_bytes, stderr_bytes = cmd_pid.communicate()
       except KeyboardInterrupt:
+        cmd_pid.kill()
+        cmd_pid.wait()
+        self.return_code = cmd_pid.returncode
         self.error_occured = True
         self.error_message = "Terminated by keyboard interrupt."
-        break
-      if not line and self.return_code is not None:
-        break
+        return
+      except BaseException:
+        cmd_pid.kill()
+        cmd_pid.wait()
+        raise
+      self.return_code = cmd_pid.returncode
+
+    stdout_text = stdout_bytes.decode("utf-8", "replace")
+    self.result_final = [
+        stripped
+        for stripped in (line.strip() for line in stdout_text.split("\n"))
+        if stripped
+    ]
+    # Keep stderr even on exit 0 because commands such as `am start` report
+    # failures to stderr while still exiting 0.
+    stderr_text = stderr_bytes.decode("utf-8", "replace")
+    self.error_final = [
+        stripped
+        for stripped in (line.strip() for line in stderr_text.split("\n"))
+        if stripped
+    ]
 
     if self.return_code == 0:
       return
@@ -94,18 +122,6 @@ class SyscallWrapper:
     # try to extract error message from stderr
     logger.debug("return code: {}".format(self.return_code))
     self.error_occured = True
-    self.error_final = []
-    while True:
-      try:
-        line = cmd_pid.stderr.readline().decode("utf-8", "replace").strip()
-        if line:
-          self.error_final.append(line)
-      except KeyboardInterrupt:
-        self.error_message = ("Error message extraction interrupted by keyboard"
-                              " interrupt:")
-        break
-      if not line:
-        break
     self.error_message = "\n".join(self.error_final)
     return
 
@@ -130,25 +146,34 @@ class SyscallWrapper:
     logger.debug("cmd: {}".format(cmd))
     self.last_command = cmd
 
-    cmd_pid = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    while cmd_pid.poll() is None:
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as cmd_pid:
       try:
-        line = cmd_pid.stdout.readline().decode("utf-8", "replace").strip()
-        if line:
-          self.intermediate_result.append(line)
-          result = terminate(line, logger)
-          if result:
-            self.error_occured = False
-            logger.debug("Found terminating condition... Result: %s", result)
-            cmd_pid.kill()
-            self.result_final.append(result)
+        while True:
+          raw_line = cmd_pid.stdout.readline()
+          if not raw_line:
             break
+          line = raw_line.decode("utf-8", "replace").strip()
+          if line:
+            self.intermediate_result.append(line)
+            result = terminate(line, logger)
+            if result:
+              self.error_occured = False
+              logger.debug("Found terminating condition... Result: %s", result)
+              cmd_pid.kill()
+              cmd_pid.wait()
+              self.result_final.append(result)
+              break
       except KeyboardInterrupt:
         self.error_occured = True
         self.error_message = "Execution interrupted by keyboard."
         cmd_pid.kill()
-        break
+        cmd_pid.wait()
+      except BaseException:
+        cmd_pid.kill()
+        cmd_pid.wait()
+        raise
 
     return
 
@@ -164,7 +189,7 @@ class AdbWrapper:
       self._logger = AdbWrapper.set_up_default_logger()
     else:
       self._logger = logger
-      self.syscall_wrapper = SyscallWrapper(logger)
+    self.syscall_wrapper = SyscallWrapper(self._logger)
 
     self.device_serial_number = serial_number
     self.adb_command = AdbWrapper.BASE_ADB_COMMAND + ["-s", serial_number]
@@ -174,22 +199,31 @@ class AdbWrapper:
   def set_up_default_logger():
     """Sets up the default logger for this class.
 
-    Logging level is set to ERROR.
+    Logging level is set to WARNING.
 
     Returns:
       A logger object.
     """
     logger = logging.getLogger(__name__)
     logger.setLevel(logging.WARNING)
-    s_handler = logging.StreamHandler()
-    s_format = logging.Formatter(
-        "%(levelname)s:%(filename)s:%(funcName)s(%(lineno)d): %(message)s")
-    s_handler.setFormatter(s_format)
-    logger.addHandler(s_handler)
+    if not logger.handlers:
+      s_handler = logging.StreamHandler()
+      s_format = logging.Formatter(
+          "%(levelname)s:%(filename)s:%(funcName)s(%(lineno)d): %(message)s")
+      s_handler.setFormatter(s_format)
+      logger.addHandler(s_handler)
     return logger
 
   def get_result(self):
     return self.syscall_wrapper.result_final
+
+  @property
+  def error_message(self):
+    return self.syscall_wrapper.error_message
+
+  @error_message.setter
+  def error_message(self, value):
+    self.syscall_wrapper.error_message = value
 
   @staticmethod
   def start_server(logger=None):
@@ -235,19 +269,28 @@ class AdbWrapper:
       logger.error("Failure: %s", sw.error_final)
       return None
 
-    if len(sw.result_final) < 2:
+    try:
+      header_idx = sw.result_final.index("List of devices attached")
+    except ValueError:
+      logger.warning("Unexpected `adb devices -l` output: missing header.")
+      return []
+
+    device_lines = sw.result_final[header_idx + 1:]
+    if not device_lines:
       logger.warning("No devices connected!")
       return []
 
     connected_devices = []
-    for line in sw.result_final[1:]:
+    for line in device_lines:
       logger.debug("line: %s", line)
 
-      device = DeviceInfo()
       line_components = line.split()
+      if len(line_components) < 2:
+        continue
+      device = DeviceInfo()
       device.serial_number = line_components[0]
 
-      if "unauthorized" in line:
+      if line_components[1] == "unauthorized":
         logger.warning("ADB has not been authorized for device with serial "
                        "number %s", device.serial_number)
         device.unauthorized = True
@@ -295,6 +338,14 @@ class AdbWrapper:
     if sw.error_occured:
       logger.error("%s failed: %s", cmd, sw.error_message)
       return False
+    # `am start` exits 0 even on launch failures (e.g., missing activity),
+    # writing lines such as "Error type 3" and "Error: ..." to stderr.
+    error_lines = [line for line in sw.error_final if line.startswith("Error")]
+    if error_lines:
+      sw.error_occured = True
+      sw.error_message = "\n".join(error_lines)
+      logger.error("%s failed: %s", cmd, sw.error_message)
+      return False
     return True
 
   def logcat_clear(self):
@@ -330,6 +381,9 @@ class AdbWrapper:
     sw.call_non_returnable_command(cmd, terminating_function)
     if sw.error_occured:
       logger.error("Failed to find pattern in logcat: %s", sw.error_message)
+      return None
+    if not sw.result_final:
+      logger.error("Logcat exited before matching terminating condition.")
       return None
     return sw.result_final[0]
 
