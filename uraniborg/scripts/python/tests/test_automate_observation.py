@@ -20,6 +20,7 @@ import argparse
 import contextlib
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import sys
@@ -2733,6 +2734,158 @@ def test_run_assigns_rebuilt_hubble_path(monkeypatch: pytest.MonkeyPatch):
 
   assert args.hubble == "/tmp/rebuilt.apk"
   verify_mock.assert_called_once()
+
+
+def _build_ab_payload(entries: list[tuple[str, bytes]]) -> bytes:
+  """Builds a 24-byte-prefixed zlib-compressed tar archive for adb backup."""
+  tar_buffer = io.BytesIO()
+  with tarfile.open(fileobj=tar_buffer, mode="w") as tar:
+    for rel_name, payload in entries:
+      info = tarfile.TarInfo(name=rel_name)
+      info.size = len(payload)
+      tar.addfile(info, io.BytesIO(payload))
+  header = b"ANDROID BACKUP\n5\n1\nnone\n"
+  assert len(header) == 24
+  return header + zlib.compress(tar_buffer.getvalue())
+
+
+def test_classify_dir_adb_backup_missing_preinstalled_and_failed_apks(
+    tmp_path: Path,
+):
+  """Covers missing preinstalled_packages.txt and failed_extraction.txt in backup."""
+  fingerprint = "google/lynx/lynx:17/CP2A/1:user/release-keys"
+  build_bytes = json.dumps({
+      "version": "2.2.0",
+      "buildInfo": [{"fingerprint": fingerprint}],
+  }).encode("utf-8")
+  packages_bytes = json.dumps({
+      "version": "2.2.0",
+      "packages": [{
+          "name": "com.example.fail",
+          "installLocation": "/data/app/fail/base.apk",
+      }],
+  }).encode("utf-8")
+  ab_payload = _build_ab_payload([
+      ("apps/com.uraniborg.hubble/ef/results/build.txt", build_bytes),
+      ("apps/com.uraniborg.hubble/ef/results/packages.txt", packages_bytes),
+  ])
+
+  mock_adb = mock.Mock()
+  mock_adb.device_serial_number = "SER123"
+  mock_adb.pull.return_value = False
+  mock_adb.shell.return_value = False
+  mock_adb.backup.side_effect = lambda dst, _pkg: (
+      Path(dst).write_bytes(ab_payload),
+      True,
+  )[1]
+
+  # Case 1: pull_preinstalled_only=True with no preinstalled_packages.txt.
+  staging_1 = tmp_path / "staging_1"
+  staging_1.mkdir()
+  assert (
+      automate_observation.classify_dir_using_build_fingerprint(
+          mock_adb,
+          "/sdcard/hubble/results",
+          str(tmp_path / "out_1"),
+          extract_apks=True,
+          logger=mock.Mock(),
+          pull_preinstalled_only=True,
+          tmp_dir=str(staging_1),
+      )
+      is None
+  )
+
+  # Case 2: failed APK extraction writes failed_extraction.txt on backup path.
+  staging_2 = tmp_path / "staging_2"
+  staging_2.mkdir()
+  out_2 = tmp_path / "out_2"
+  target_dir = automate_observation.classify_dir_using_build_fingerprint(
+      mock_adb,
+      "/sdcard/hubble/results",
+      str(out_2),
+      extract_apks=True,
+      logger=mock.Mock(),
+      pull_preinstalled_only=False,
+      tmp_dir=str(staging_2),
+  )
+  assert target_dir == str(out_2 / fingerprint / "000")
+  failed_file = Path(target_dir) / "apks" / "failed_extraction.txt"
+  assert json.loads(failed_file.read_text()) == {
+      "com.example.fail": "/data/app/fail/base.apk"
+  }
+
+
+def test_set_up_logging_debug_level():
+  """Sets DEBUG log level when -D is provided."""
+  mod_logger = logging.getLogger("automate_observation")
+  orig_handlers = list(mod_logger.handlers)
+  orig_level = mod_logger.level
+  mod_logger.handlers.clear()
+  try:
+    result = automate_observation.set_up_logging(argparse.Namespace(debug=1))
+    assert result.level == logging.DEBUG
+  finally:
+    mod_logger.handlers[:] = orig_handlers
+    mod_logger.setLevel(orig_level)
+
+
+def test_event_emitter_close_ignores_oserror():
+  """Swallows OSError when closing the event stream and clears the handle."""
+  stream = mock.Mock()
+  stream.close.side_effect = OSError("broken pipe")
+  emitter = automate_observation.EventEmitter(stream)
+
+  emitter.close()
+  emitter.close()
+  stream.close.assert_called_once_with()
+  assert not emitter.enabled
+
+
+def test_simple_adb_helper_wrappers():
+  """Covers clear_logcat, remove_previous_installation, and Xiaomi launcher."""
+  mock_adb = mock.Mock()
+  automate_observation.clear_logcat(mock_adb)
+  mock_adb.logcat_clear.assert_called_once_with()
+
+  mock_adb.uninstall.return_value = True
+  assert automate_observation.remove_previous_installation(mock_adb) is True
+  mock_adb.uninstall.assert_called_once_with("com.uraniborg.hubble")
+
+  mock_adb.am_start.return_value = False
+  assert automate_observation.launch_xiaomi_file_explorer(mock_adb) is False
+  mock_adb.am_start.assert_called_once_with(
+      "com.mi.android.globalFileexplorer",
+      "com.android.fileexplorer.FileExplorerTabActivity",
+  )
+
+
+def test_process_device_xiaomi_logs_file_explorer_failure(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Logs an error when launching Xiaomi's file explorer returns False."""
+  _set_argv(monkeypatch)
+  args = automate_observation.parse_arguments()
+  logger = mock.Mock()
+
+  with mock.patch("automate_observation.AdbWrapper"), mock.patch(
+      "automate_observation.is_hubble_installed", return_value=False
+  ), mock.patch(
+      "automate_observation.is_xiaomi_phone", return_value=True
+  ), mock.patch("automate_observation.adb_push_hubble"), mock.patch(
+      "automate_observation.launch_xiaomi_file_explorer", return_value=False
+  ), mock.patch(
+      "automate_observation.wait_for_xiaomi_manual_install", return_value=False
+  ):
+    result = automate_observation.process_device(
+        _make_mock_device("SER123"),
+        args,
+        logger,
+        automate_observation.EventEmitter(),
+        automate_observation.RunState(),
+    )
+
+  logger.error.assert_any_call("Failed to launch Xiaomi file explorer")
+  assert result.error["reason"] == automate_observation.REASON_STDIN_CLOSED
 
 
 if __name__ == "__main__":
