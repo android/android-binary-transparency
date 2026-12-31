@@ -1306,7 +1306,7 @@ def ensure_android_sdk(hubble_project_dir: str, logger: logging.Logger) -> bool:
     with open(local_props_path, "r") as f:
       for line in f:
         if line.startswith("sdk.dir="):
-          sdk_dir = line.split("=")[1].strip()
+          sdk_dir = line.split("=", 1)[1].strip()
           logger.debug("Found sdk.dir in local.properties: %s", sdk_dir)
           if os.path.exists(sdk_dir):
             return True

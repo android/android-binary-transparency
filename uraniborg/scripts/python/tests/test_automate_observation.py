@@ -2503,16 +2503,14 @@ def test_ensure_android_sdk_from_env(
 def test_ensure_android_sdk_from_local_properties(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-  """Accepts an existing sdk.dir and rejects a stale one when no default exists."""
-  # TODO(follow-up): Add a test for sdk.dir paths containing "=" once
-  # ensure_android_sdk() uses split("=", 1) instead of split("=")[1].
+  """Accepts an existing sdk.dir (including '=') and rejects a stale one."""
   monkeypatch.delenv("ANDROID_HOME", raising=False)
   monkeypatch.delenv("ANDROID_SDK_ROOT", raising=False)
   fake_home = tmp_path / "home"
   fake_home.mkdir()
   monkeypatch.setenv("HOME", str(fake_home))
 
-  sdk_dir = tmp_path / "sdk"
+  sdk_dir = tmp_path / "sdk=v1"
   sdk_dir.mkdir()
   project_dir = tmp_path / "Hubble"
   project_dir.mkdir()
