@@ -2482,5 +2482,260 @@ def test_adb_installed(return_code: int, expected: bool):
     assert automate_observation.adb_installed(mock.Mock()) is expected
 
 
+@pytest.mark.parametrize("env_var", ["ANDROID_HOME", "ANDROID_SDK_ROOT"])
+def test_ensure_android_sdk_from_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env_var: str
+):
+  """Returns True when ANDROID_HOME or ANDROID_SDK_ROOT is set."""
+  monkeypatch.delenv("ANDROID_HOME", raising=False)
+  monkeypatch.delenv("ANDROID_SDK_ROOT", raising=False)
+  monkeypatch.setenv(env_var, "/custom/android-sdk")
+  project_dir = tmp_path / "Hubble"
+  project_dir.mkdir()
+
+  assert (
+      automate_observation.ensure_android_sdk(str(project_dir), mock.Mock())
+      is True
+  )
+  assert not (project_dir / "local.properties").exists()
+
+
+def test_ensure_android_sdk_from_local_properties(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+  """Accepts an existing sdk.dir and rejects a stale one when no default exists."""
+  # TODO(follow-up): Add a test for sdk.dir paths containing "=" once
+  # ensure_android_sdk() uses split("=", 1) instead of split("=")[1].
+  monkeypatch.delenv("ANDROID_HOME", raising=False)
+  monkeypatch.delenv("ANDROID_SDK_ROOT", raising=False)
+  fake_home = tmp_path / "home"
+  fake_home.mkdir()
+  monkeypatch.setenv("HOME", str(fake_home))
+
+  sdk_dir = tmp_path / "sdk"
+  sdk_dir.mkdir()
+  project_dir = tmp_path / "Hubble"
+  project_dir.mkdir()
+  local_props = project_dir / "local.properties"
+  original_content = f"sdk.dir={sdk_dir}\n"
+  local_props.write_text(original_content)
+
+  assert (
+      automate_observation.ensure_android_sdk(str(project_dir), mock.Mock())
+      is True
+  )
+  assert local_props.read_text() == original_content
+
+  local_props.write_text(f"sdk.dir={tmp_path / 'missing-sdk'}\n")
+  assert (
+      automate_observation.ensure_android_sdk(str(project_dir), mock.Mock())
+      is False
+  )
+
+
+@pytest.mark.parametrize(
+    "platform_name,rel_sdk_dir",
+    [
+        ("darwin", "Library/Android/sdk"),
+        ("linux", "Android/Sdk"),
+    ],
+)
+def test_ensure_android_sdk_autodetects_and_rewrites_local_properties(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    platform_name: str,
+    rel_sdk_dir: str,
+):
+  """Auto-detects the platform SDK and preserves unrelated local.properties."""
+  monkeypatch.delenv("ANDROID_HOME", raising=False)
+  monkeypatch.delenv("ANDROID_SDK_ROOT", raising=False)
+  monkeypatch.setattr(sys, "platform", platform_name)
+  fake_home = tmp_path / "home"
+  sdk_dir = fake_home / rel_sdk_dir
+  sdk_dir.mkdir(parents=True)
+  monkeypatch.setenv("HOME", str(fake_home))
+
+  project_dir = tmp_path / "Hubble"
+  project_dir.mkdir()
+  local_props = project_dir / "local.properties"
+
+  assert (
+      automate_observation.ensure_android_sdk(str(project_dir), mock.Mock())
+      is True
+  )
+  assert local_props.read_text() == f"sdk.dir={sdk_dir}\n"
+
+  local_props.write_text(
+      "# Keep comment\n"
+      f"sdk.dir={tmp_path / 'stale'}\n"
+      "other.prop=value\n"
+  )
+  assert (
+      automate_observation.ensure_android_sdk(str(project_dir), mock.Mock())
+      is True
+  )
+  assert local_props.read_text() == (
+      "# Keep comment\n"
+      "other.prop=value\n"
+      f"sdk.dir={sdk_dir}\n"
+  )
+
+
+@pytest.mark.parametrize("platform_name", ["darwin", "linux", "win32"])
+def test_ensure_android_sdk_not_found(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform_name: str
+):
+  """Returns False when no env var, local.properties, or default SDK exists."""
+  monkeypatch.delenv("ANDROID_HOME", raising=False)
+  monkeypatch.delenv("ANDROID_SDK_ROOT", raising=False)
+  monkeypatch.setattr(sys, "platform", platform_name)
+  fake_home = tmp_path / "home"
+  fake_home.mkdir()
+  monkeypatch.setenv("HOME", str(fake_home))
+  project_dir = tmp_path / "Hubble"
+  project_dir.mkdir()
+
+  assert (
+      automate_observation.ensure_android_sdk(str(project_dir), mock.Mock())
+      is False
+  )
+  assert not (project_dir / "local.properties").exists()
+
+
+def _setup_fake_uraniborg_tree(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[Path, Path]:
+  """Redirects automate_observation.__file__ into an isolated tmp_path tree."""
+  fake_script = tmp_path / "scripts" / "python" / "automate_observation.py"
+  fake_script.parent.mkdir(parents=True)
+  fake_script.write_text("")
+  monkeypatch.setattr(automate_observation, "__file__", str(fake_script))
+  hubble_dir = tmp_path / "AndroidStudioProject" / "Hubble"
+  hubble_dir.mkdir(parents=True)
+  latest_link = tmp_path / "prebuilts" / "APK" / "latest"
+  return hubble_dir, latest_link
+
+
+def test_rebuild_hubble_success_creates_and_replaces_symlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+  """Runs gradlew assembleDebug and creates or replaces prebuilts/APK/latest."""
+  hubble_dir, latest_link = _setup_fake_uraniborg_tree(monkeypatch, tmp_path)
+  sw = mock.Mock()
+  sw.error_occured = False
+  sw.result_final = ["BUILD SUCCESSFUL"]
+
+  with mock.patch(
+      "automate_observation.ensure_android_sdk", return_value=True
+  ), mock.patch("automate_observation.SyscallWrapper", return_value=sw):
+    apk_path, error = automate_observation.rebuild_hubble(mock.Mock())
+
+  expected_target = (
+      "../../AndroidStudioProject/Hubble/app/build/outputs/apk/debug/"
+      "app-debug.apk"
+  )
+  assert error is None
+  assert apk_path == str(latest_link)
+  assert os.readlink(latest_link) == expected_target
+  sw.call_returnable_command.assert_called_once_with(
+      [str(hubble_dir / "gradlew"), "assembleDebug"], cwd=str(hubble_dir)
+  )
+
+  # Replacing an existing broken symlink succeeds cleanly.
+  latest_link.unlink()
+  latest_link.symlink_to("nonexistent-target")
+  with mock.patch(
+      "automate_observation.ensure_android_sdk", return_value=True
+  ), mock.patch("automate_observation.SyscallWrapper", return_value=sw):
+    apk_path, error = automate_observation.rebuild_hubble(mock.Mock())
+
+  assert error is None
+  assert apk_path == str(latest_link)
+  assert os.readlink(latest_link) == expected_target
+
+
+def test_rebuild_hubble_gradle_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+  """Returns hubble_build_failed without touching latest when Gradle fails."""
+  _, latest_link = _setup_fake_uraniborg_tree(monkeypatch, tmp_path)
+  sw = mock.Mock()
+  sw.error_occured = True
+  sw.return_code = 1
+  sw.error_message = "compile failed"
+
+  with mock.patch(
+      "automate_observation.ensure_android_sdk", return_value=True
+  ), mock.patch("automate_observation.SyscallWrapper", return_value=sw):
+    apk_path, error = automate_observation.rebuild_hubble(mock.Mock())
+
+  assert apk_path is None
+  assert error == {
+      "reason": automate_observation.REASON_HUBBLE_BUILD_FAILED,
+      "message": "Failed to (re)build Hubble APK: [1] compile failed",
+  }
+  assert not latest_link.exists() and not latest_link.is_symlink()
+
+
+def test_rebuild_hubble_symlink_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+  """Returns hubble_build_failed when removing or creating latest raises."""
+  _, latest_link = _setup_fake_uraniborg_tree(monkeypatch, tmp_path)
+  latest_link.parent.mkdir(parents=True)
+  latest_link.symlink_to("old-target")
+  sw = mock.Mock()
+  sw.error_occured = False
+  sw.result_final = []
+
+  with mock.patch(
+      "automate_observation.ensure_android_sdk", return_value=True
+  ), mock.patch(
+      "automate_observation.SyscallWrapper", return_value=sw
+  ), mock.patch(
+      "automate_observation.os.remove", side_effect=OSError("permission denied")
+  ):
+    apk_path, error = automate_observation.rebuild_hubble(mock.Mock())
+
+  assert apk_path is None
+  assert error["reason"] == automate_observation.REASON_HUBBLE_BUILD_FAILED
+  assert "Failed to remove old symlink" in error["message"]
+
+  with mock.patch(
+      "automate_observation.ensure_android_sdk", return_value=True
+  ), mock.patch(
+      "automate_observation.SyscallWrapper", return_value=sw
+  ), mock.patch(
+      "automate_observation.os.symlink", side_effect=OSError("read-only fs")
+  ):
+    apk_path, error = automate_observation.rebuild_hubble(mock.Mock())
+
+  assert apk_path is None
+  assert error["reason"] == automate_observation.REASON_HUBBLE_BUILD_FAILED
+  assert "Failed to create symlink" in error["message"]
+
+
+def test_run_assigns_rebuilt_hubble_path(monkeypatch: pytest.MonkeyPatch):
+  """Passes the rebuilt APK path into verify_hubble when -H is omitted."""
+  monkeypatch.setattr(sys, "argv", ["automate_observation.py"])
+  args = automate_observation.parse_arguments()
+  assert args.hubble is None
+
+  with mock.patch(
+      "automate_observation.supported_platform", return_value=True
+  ), mock.patch(
+      "automate_observation.rebuild_hubble",
+      return_value=("/tmp/rebuilt.apk", None),
+  ), mock.patch(
+      "automate_observation.verify_hubble", return_value=False
+  ) as verify_mock:
+    automate_observation.run(
+        args, mock.Mock(), automate_observation.EventEmitter()
+    )
+
+  assert args.hubble == "/tmp/rebuilt.apk"
+  verify_mock.assert_called_once()
+
+
 if __name__ == "__main__":
   sys.exit(pytest.main([__file__]))
